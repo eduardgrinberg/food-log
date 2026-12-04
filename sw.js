@@ -1,6 +1,6 @@
 // Offline cache for the app shell. API calls (cross-origin) are never cached.
 // Bump CACHE when any shell file changes so installed copies pick up the update.
-const CACHE = 'food-log-v5';
+const CACHE = 'food-log-v6';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/ai.js', 'js/db.js', 'js/nutrients.js', 'js/stats.js', 'js/pricing.js', 'js/voice.js',

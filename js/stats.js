@@ -96,11 +96,29 @@ export function historyLines(entries, limit = 40) {
       m.get(key).count++;
     }
   }
+  return [...m.values()].sort((a, b) => b.count - a.count).slice(0, limit).map(({ it }) => itemLine(it));
+}
+
+function itemLine(it) {
   const r = v => (typeof v === 'number' ? Math.round(v * 10) / 10 : '?');
-  return [...m.values()].sort((a, b) => b.count - a.count).slice(0, limit).map(({ it }) => {
-    const n = it.nutrients || {};
-    return `${it.name} | ${it.amount}${it.grams ? ` (${Math.round(it.grams)} g)` : ''} | ${r(n.calories)} kcal, ${r(n.protein)} P, ${r(n.carbs)} C, ${r(n.fat)} F`;
-  });
+  const n = it.nutrients || {};
+  return `${it.name} | ${it.amount}${it.grams ? ` (${Math.round(it.grams)} g)` : ''} | ${r(n.calories)} kcal, ${r(n.protein)} P, ${r(n.carbs)} C, ${r(n.fat)} F`;
+}
+
+// Everything logged on one day, in time order, with the user's own words, so the AI can
+// resolve references like "the other half of what I had at lunch". excludeId skips the
+// entry being edited, which is already in the conversation.
+export function dayLogLines(entries, excludeId = null) {
+  return entries
+    .filter(e => e.id !== excludeId)
+    .sort((a, b) => (a.time || '').localeCompare(b.time || '') || (a.createdAt || '').localeCompare(b.createdAt || ''))
+    .flatMap(e => {
+      const said = (e.text || e.title || '').replace(/\s+/g, ' ').trim();
+      return [
+        `${e.time || '??:??'}${e.meal ? ` ${e.meal}` : ''}${said ? `: "${said}"` : ''}`,
+        ...(e.items || []).map(it => `  - ${itemLine(it)}`),
+      ];
+    });
 }
 
 export function toCSV(rows) {

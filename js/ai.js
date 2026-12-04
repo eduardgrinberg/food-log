@@ -63,11 +63,14 @@ export function buildSchema(nutrients) {
   };
 }
 
-export function systemPrompt({ settings, nutrients, history, now }) {
+export function systemPrompt({ settings, nutrients, history, dayLog, logDate, now }) {
   const nutrientLines = nutrients.map(n => `- ${n.id}: ${n.label}, ${n.unit}${n.hint ? ` (${n.hint})` : ''}`).join('\n');
   const historyBlock = history?.length
     ? `\n\n## Foods this user logged recently\nReuse these values when the user refers to the same food ("my usual shake", a brand they logged before), scaled to the amount. Format: name | amount | kcal, protein g, carbs g, fat g.\n${history.join('\n')}`
     : '';
+  const dayBlock = dayLog?.length
+    ? `\n\n## Already logged on ${logDate} (the day this entry goes on)\nEach line: time, meal, and the user's own words in quotes, then the items as logged (name | amount | kcal, protein g, carbs g, fat g). When the user refers to something here ("the other half", "same as lunch", "another one of those"), take the items and values from this log and scale them; ask only if it is genuinely ambiguous which entry they mean. Do not re-log these entries: propose only what the user is adding now.\n${dayLog.join('\n')}`
+    : logDate ? `\n\n## Already logged on ${logDate}\nNothing yet.` : '';
   const ctx = settings.userContext?.trim() ? `\n\n## About the user (written by them)\n${settings.userContext.trim()}` : '';
   return `You are the nutrition-estimation engine inside a personal food diary app. The user types, in free text, what they ate or drank and how much. You turn that into a list of food items with nutrient estimates, which the user reviews and accepts before anything is logged.
 
@@ -97,7 +100,7 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 ## Nutrients to estimate (ids and units)
 ${nutrientLines}
 
-Current local date and time for the user: ${now}.${ctx}${historyBlock}`;
+Current local date and time for the user: ${now}.${ctx}${dayBlock}${historyBlock}`;
 }
 
 // ---- Provider calls ----------------------------------------------------------
@@ -229,10 +232,10 @@ export function normalizeTurn(parsed, nutrients) {
 // conversation: [{role:'user'|'assistant', content:string, raw?, provider?}]
 // onUsage({provider, model, input, output, cacheRead, cacheWrite}) is called once per billed
 // response, before the reply is validated, so failed-but-billed calls are still counted.
-export async function runTurn({ settings, keys, conversation, history, now, onUsage }) {
+export async function runTurn({ settings, keys, conversation, history, dayLog, logDate, now, onUsage }) {
   const nutrients = allNutrients(settings);
   const schema = buildSchema(nutrients);
-  const system = systemPrompt({ settings, nutrients, history, now });
+  const system = systemPrompt({ settings, nutrients, history, dayLog, logDate, now });
   const provider = settings.provider;
   const model = settings.models[provider];
   const key = keys[provider];

@@ -10,10 +10,10 @@ import {
 } from './voice.js';
 import {
   isoDate, addDays, prettyDate, parseDate, localTimestamp, timeZone, entryItems, dailyTotals,
-  rangeSummary, topFoods, mealSplit, historyLines, toCSV, daysBetween,
+  rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -509,6 +509,10 @@ async function send(textArg) {
     const history = state.settings.sendHistory
       ? historyLines(await db.entriesBetween(addDays(isoDate(), -60), isoDate()))
       : [];
+    const dayLog = state.settings.sendHistory
+      ? dayLogLines(await db.entriesBetween(c.date, c.date), c.editingId)
+      : [];
+    const logDate = state.settings.sendHistory ? c.date : null;
     const now = `${new Date().toLocaleString('en-GB', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' })} (${timeZone() || 'local time'}); this entry will be logged on ${c.date} at ${c.time}`;
     const conversation = c.turns.map(t => ({ role: t.role, content: t.content, raw: t.raw, provider: t.provider }));
     let turnCost = 0, turnUnpriced = false;
@@ -522,7 +526,7 @@ async function send(textArg) {
     };
     const res = MOCK
       ? await new Promise(r => setTimeout(() => r(mockTurn({ settings: state.settings, conversation, onUsage })), 700))
-      : await runTurn({ settings: state.settings, keys: state.keys, conversation, history, now, onUsage });
+      : await runTurn({ settings: state.settings, keys: state.keys, conversation, history, dayLog, logDate, now, onUsage });
     c.turns.push({ role: 'assistant', content: res.text, raw: res.raw, provider: res.provider, model: res.model, turn: res.turn, cost: turnUnpriced ? null : turnCost });
     if (res.turn.kind === 'proposal') {
       c.proposal = proposalFrom(res.turn.items, res.turn.meal || c.proposal?.meal, res.turn.assumptions);
@@ -1096,7 +1100,7 @@ async function renderSettings() {
     }), 'Sent with every request. Helps the AI resolve brands and your shorthand.'),
     h('label', { class: 'check' }, h('input', {
       type: 'checkbox', checked: st.sendHistory, onchange: async e => { st.sendHistory = e.target.checked; await saveSettings(); },
-    }), ' Send my recently logged foods (names and macros, last 60 days) so repeat foods get consistent values'));
+    }), ' Send my food log: everything logged on the entry\'s day (so "same as lunch" works) and my usual foods from the last 60 days (so repeat foods get consistent values)'));
 
   // Nutrients: tracked (ordered, with goals) then the rest grouped.
   const all = allNutrients(st);
