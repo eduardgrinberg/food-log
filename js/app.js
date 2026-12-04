@@ -1,0 +1,1471 @@
+import { db, requestPersistence } from './db.js';
+import {
+  CATALOG, normalizeSettings, allNutrients, trackedNutrients, sumNutrient, sumAll, scaleItem,
+  fmt, goalStatus, slugify, MACRO_IDS,
+} from './nutrients.js';
+import { runTurn, mockTurn, PROVIDERS } from './ai.js';
+import { priceFor, costOf, fmtUSD, fmtTokens } from './pricing.js';
+import {
+  voiceSupport, createRecognizer, resolveLang, speak, cancelSpeech, unlockSpeech, langForText, voicesFor, voiceCommand,
+} from './voice.js';
+import {
+  isoDate, addDays, prettyDate, parseDate, localTimestamp, timeZone, entryItems, dailyTotals,
+  rangeSummary, topFoods, mealSplit, historyLines, toCSV, daysBetween,
+} from './stats.js';
+
+const APP_VERSION = '1.3.0';
+const MOCK = new URLSearchParams(location.search).has('mock');
+
+// ---------------------------------------------------------------- state
+
+const state = {
+  view: 'diary',
+  date: isoDate(),
+  settings: null,
+  keys: {},
+  chat: null,
+  summary: { preset: '7', from: addDays(isoDate(), -6), to: isoDate(), metric: 'calories' },
+  expanded: new Set(),
+  settingsTab: null,
+  // Voice: `on` = hands-free conversation mode; phase drives the UI.
+  voice: { on: false, phase: 'idle', interim: '', hint: '', rec: null, stream: null, session: 0 },
+};
+
+function newChat(overrides = {}) {
+  return {
+    turns: [],          // [{role, content, raw?, provider?, turn?}]
+    pending: false,
+    error: null,
+    proposal: null,     // {items:[{base, factor}], meal, time, assumptions, dirty}
+    answers: {},        // question index -> selected option (multi-question rounds)
+    date: state.date,
+    time: nowHHMM(),
+    editingId: null,
+    editingEntry: null,
+    draft: '',
+    showAll: false,
+    usage: { requests: 0, input: 0, output: 0, cost: 0, unpriced: 0, models: [] },
+    ...overrides,
+  };
+}
+
+function nowHHMM() {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+// ---------------------------------------------------------------- DOM helpers
+
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+    else if (k === 'value') el.value = v;
+    else if (k === 'checked' || k === 'disabled' || k === 'selected' || k === 'open') el[k] = !!v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  append(el, kids);
+  return el;
+}
+function append(el, kids) {
+  for (const c of kids.flat(Infinity)) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+const SVGNS = 'http://www.w3.org/2000/svg';
+function s(tag, attrs, ...kids) {
+  const el = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) if (v !== null && v !== undefined) el.setAttribute(k, v);
+  for (const c of kids.flat()) if (c) el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return el;
+}
+
+function toast(msg, kind = '') {
+  const t = h('div', { class: `toast ${kind}`, role: 'status' }, msg);
+  document.body.append(t);
+  setTimeout(() => t.classList.add('show'), 10);
+  setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); }, 2600);
+}
+
+const STATUS_TEXT = { good: '✓ on goal', warn: '≈ close', over: '▲ over', under: '▼ under' };
+
+function progressBar(value, goal, goalType) {
+  const st = goalStatus(value, goal, goalType);
+  const pct = goal && value !== null ? Math.min(value / goal, 1) * 100 : 0;
+  return h('div', { class: `bar ${st || ''}`, role: 'presentation' },
+    h('div', { class: 'bar-fill', style: { width: `${pct}%` } }),
+    goalType === 'target' ? h('div', { class: 'bar-tick', style: { left: '100%' } }) : null);
+}
+
+function goalLabel(n) {
+  if (!n.goal || n.goalType === 'none') return '';
+  const sym = { max: '≤', min: '≥', target: '≈' }[n.goalType] || '';
+  return `${sym} ${fmt(n.goal, n.unit)} ${n.unit}`;
+}
+
+function partialMark(sum) {
+  // Some items had no value for this nutrient: show the total as a lower bound.
+  return sum.value !== null && sum.known < sum.total
+    ? h('span', { class: 'partial', title: `${sum.total - sum.known} of ${sum.total} items had no value` }, '+')
+    : null;
+}
+
+// ---------------------------------------------------------------- persistence
+
+async function saveSettings() { await db.set('settings', state.settings); }
+async function saveKeys() { await db.set('keys', state.keys); }
+
+function usageCost(u) { return costOf(u, priceFor(u.model, state.settings.priceOverrides)); }
+
+// Store one billed response. Cost is derived from tokens at display time, so fixing a
+// price in Settings re-prices history too.
+async function recordUsage(u, purpose) {
+  const rec = {
+    id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    at: localTimestamp(), date: isoDate(), purpose,
+    provider: u.provider, model: u.model,
+    input: u.input, output: u.output, cacheRead: u.cacheRead || 0, cacheWrite: u.cacheWrite || 0,
+    ...(u.seconds !== undefined ? { seconds: u.seconds } : {}),
+  };
+  try { await db.addUsage(rec); } catch { /* never let accounting break logging */ }
+  return rec;
+}
+
+// ---------------------------------------------------------------- routing
+
+const VIEWS = { diary: renderDiary, add: renderAdd, summary: renderSummary, settings: renderSettings };
+
+function go(view) {
+  if (view !== 'add' && state.voice.on) stopVoice();
+  const hash = view === 'settings' && state.settingsTab ? `#settings/${state.settingsTab}` : `#${view}`;
+  if (location.hash !== hash) history.pushState(null, '', hash);
+  state.view = view;
+  render();
+}
+// Hash routes: #diary, #add, #summary, #settings[/goals|ai|cost|data]
+function applyHash() {
+  const [v, sub] = location.hash.slice(1).split('/');
+  state.view = VIEWS[v] ? v : 'diary';
+  if (v === 'settings' && sub) state.settingsTab = sub;
+}
+window.addEventListener('popstate', () => { applyHash(); if (state.view !== 'add' && state.voice.on) stopVoice(); render(); });
+
+let renderSeq = 0;
+async function render() {
+  const seq = ++renderSeq;
+  document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
+  const node = await VIEWS[state.view]();
+  if (seq !== renderSeq) return; // a newer render started meanwhile
+  const main = document.getElementById('main');
+  main.replaceChildren(node);
+  if (state.view === 'add') scrollChatToEnd();
+}
+
+function topbar(title, ...right) {
+  return h('header', { class: 'topbar' }, h('h1', null, title), h('div', { class: 'topbar-actions' }, right));
+}
+
+// ---------------------------------------------------------------- Diary
+
+async function renderDiary() {
+  const entries = (await db.entriesBetween(state.date, state.date))
+    .sort((a, b) => (a.loggedAt || '').localeCompare(b.loggedAt || ''));
+  const tracked = trackedNutrients(state.settings);
+  const items = entryItems(entries);
+  const totals = sumAll(items, tracked.map(n => n.id));
+
+  const dateInput = h('input', {
+    type: 'date', class: 'date-input', value: state.date, 'aria-label': 'Choose date',
+    onchange: e => { if (e.target.value) { state.date = e.target.value; render(); } },
+  });
+
+  const nav = h('div', { class: 'datenav' },
+    h('button', { class: 'icon-btn', 'aria-label': 'Previous day', onclick: () => { state.date = addDays(state.date, -1); render(); } }, '‹'),
+    h('label', { class: 'date-label' }, h('span', null, prettyDate(state.date)), dateInput),
+    h('button', { class: 'icon-btn', 'aria-label': 'Next day', onclick: () => { state.date = addDays(state.date, 1); render(); } }, '›'));
+
+  const cal = tracked.find(n => n.id === 'calories');
+  const macros = tracked.filter(n => MACRO_IDS.includes(n.id));
+  const others = tracked.filter(n => n.id !== 'calories' && !MACRO_IDS.includes(n.id));
+
+  let hero = null;
+  if (cal) {
+    const v = totals.calories;
+    const remaining = cal.goal && v.value !== null ? cal.goal - v.value : null;
+    const st = goalStatus(v.value, cal.goal, cal.goalType);
+    hero = h('section', { class: 'card hero' },
+      h('div', { class: 'hero-row' },
+        h('div', null,
+          h('div', { class: 'hero-num' }, fmt(v.value ?? 0, 'kcal'), partialMark(v)),
+          h('div', { class: 'muted' }, `kcal eaten${cal.goal ? ` of ${fmt(cal.goal, 'kcal')}` : ''}`)),
+        remaining !== null ? h('div', { class: 'hero-side' },
+          h('div', { class: 'hero-num small' }, fmt(Math.abs(remaining), 'kcal')),
+          h('div', { class: 'muted' }, remaining >= 0 ? 'kcal left' : 'kcal over')) : null),
+      progressBar(v.value, cal.goal, cal.goalType),
+      st ? h('div', { class: `status-text ${st}` }, STATUS_TEXT[st]) : null,
+      macros.length ? h('div', { class: 'macro-grid' }, macros.map(n => {
+        const t = totals[n.id];
+        return h('div', { class: 'macro' },
+          h('div', { class: 'macro-label' }, n.label),
+          h('div', { class: 'macro-val' }, fmt(t.value ?? 0, n.unit), partialMark(t), h('span', { class: 'muted' }, n.goal ? ` / ${fmt(n.goal, n.unit)}${n.unit}` : n.unit)),
+          progressBar(t.value, n.goal, n.goalType));
+      })) : null);
+  }
+
+  const otherCard = others.length ? h('section', { class: 'card' },
+    h('h2', null, 'Nutrients'),
+    h('div', { class: 'nutrient-list' }, others.map(n => {
+      const t = totals[n.id];
+      const st = goalStatus(t.value, n.goal, n.goalType);
+      return h('div', { class: 'nutrient-row' },
+        h('div', { class: 'nr-head' },
+          h('span', null, n.label),
+          h('span', { class: 'nr-val' }, `${fmt(t.value, n.unit)} ${n.unit}`, partialMark(t),
+            h('span', { class: 'muted' }, n.goal && n.goalType !== 'none' ? `  ${goalLabel(n)}` : ''),
+            st ? h('span', { class: `status-dot ${st}`, title: STATUS_TEXT[st], 'aria-label': STATUS_TEXT[st] }, STATUS_TEXT[st].split(' ')[0]) : null)),
+        n.goal && n.goalType !== 'none' ? progressBar(t.value, n.goal, n.goalType) : null);
+    }))) : null;
+
+  // Entries grouped by meal, in the configured meal order.
+  const meals = state.settings.meals;
+  const groups = new Map();
+  for (const e of entries) {
+    const k = e.meal && meals.includes(e.meal) ? e.meal : (e.meal || 'Other');
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(e);
+  }
+  const groupOrder = [...meals.filter(m => groups.has(m)), ...[...groups.keys()].filter(k => !meals.includes(k))];
+
+  const list = entries.length
+    ? groupOrder.map(meal => {
+      const es = groups.get(meal);
+      const kcal = sumNutrient(entryItems(es), 'calories').value;
+      return h('section', { class: 'meal-group' },
+        h('div', { class: 'meal-head' }, h('h2', null, meal), h('span', { class: 'muted' }, kcal !== null ? `${fmt(kcal, 'kcal')} kcal` : '')),
+        es.map(e => entryCard(e, tracked)));
+    })
+    : h('div', { class: 'empty' },
+      h('p', null, 'Nothing logged for this day.'),
+      h('button', { class: 'btn primary', onclick: () => startAdd() }, 'Log food'));
+
+  return h('div', { class: 'view diary' },
+    topbar('Diary'),
+    nav, hero, otherCard, list,
+    h('button', { class: 'fab', 'aria-label': 'Log food', onclick: () => startAdd() }, '+'));
+}
+
+function entryCard(e, tracked) {
+  const kcal = sumNutrient(e.items, 'calories');
+  const open = state.expanded.has(e.id);
+  const time = e.time || (e.loggedAt || '').slice(11, 16);
+  const shown = tracked.slice(0, 8);
+  return h('article', { class: 'entry' },
+    h('button', {
+      class: 'entry-head', 'aria-expanded': String(open),
+      onclick: () => { open ? state.expanded.delete(e.id) : state.expanded.add(e.id); render(); },
+    },
+      h('div', { class: 'entry-main' },
+        h('div', { class: 'entry-title' }, e.title || e.items.map(i => i.name).join(', ')),
+        h('div', { class: 'muted small' }, `${time} · ${e.items.length} item${e.items.length === 1 ? '' : 's'}`)),
+      h('div', { class: 'entry-kcal' }, kcal.value !== null ? fmt(kcal.value, 'kcal') : '–', h('span', { class: 'muted small' }, ' kcal'))),
+    open ? h('div', { class: 'entry-body' },
+      e.text ? h('p', { class: 'entry-text' }, `“${e.text}”`) : null,
+      h('div', { class: 'table-wrap' }, h('table', { class: 'ntable' },
+        h('thead', null, h('tr', null, h('th', { class: 'sticky' }, 'Item'), shown.map(n => h('th', null, n.label, h('div', { class: 'unit' }, n.unit))))),
+        h('tbody', null, e.items.map(it => h('tr', null,
+          h('td', { class: 'sticky' }, h('div', null, it.name), h('div', { class: 'muted small' }, [it.amount, it.grams ? `${Math.round(it.grams)} g` : null].filter(Boolean).join(' · '))),
+          shown.map(n => h('td', null, fmt(it.nutrients?.[n.id], n.unit)))))))),
+      e.assumptions?.length ? h('ul', { class: 'assumptions' }, e.assumptions.map(a => h('li', null, a))) : null,
+      e.ai?.requests ? h('p', { class: 'muted small' }, `AI cost ${chatCostText(e.ai)} · ${e.ai.requests} request${e.ai.requests === 1 ? '' : 's'} · ${e.ai.models.join(', ')}`) : null,
+      h('div', { class: 'entry-actions' },
+        h('button', { class: 'btn small', onclick: () => editEntry(e) }, 'Edit'),
+        h('button', { class: 'btn small', onclick: () => relog(e) }, e.date === isoDate() ? 'Log again' : 'Log again today'),
+        h('button', { class: 'btn small danger', onclick: () => deleteEntry(e) }, 'Delete'))) : null);
+}
+
+async function deleteEntry(e) {
+  if (!confirm(`Delete “${e.title || e.items.map(i => i.name).join(', ')}”?`)) return;
+  await db.deleteEntry(e.id);
+  toast('Deleted');
+  render();
+}
+
+function relog(e) {
+  state.chat = newChat({ date: isoDate(), time: nowHHMM() });
+  state.chat.proposal = proposalFrom(e.items, e.meal, e.assumptions);
+  state.chat.sourceText = e.text;
+  state.chat.title = e.title;
+  go('add');
+}
+
+function editEntry(e) {
+  state.chat = newChat({ date: e.date, time: e.time || (e.loggedAt || '').slice(11, 16) || nowHHMM(), editingId: e.id, editingEntry: e });
+  state.chat.proposal = proposalFrom(e.items, e.meal, e.assumptions);
+  state.chat.sourceText = e.text;
+  state.chat.title = e.title;
+  go('add');
+}
+
+function startAdd() {
+  if (!state.chat || state.chat.editingId || (!state.chat.turns.length && !state.chat.proposal)) state.chat = newChat();
+  state.chat.date = state.chat.turns.length ? state.chat.date : state.date;
+  go('add');
+}
+
+// ---------------------------------------------------------------- Add (AI chat)
+
+function proposalFrom(items, meal, assumptions) {
+  return {
+    items: items.map(it => ({ base: structuredClone(it), factor: 1 })),
+    meal: meal || null,
+    assumptions: assumptions || [],
+    dirty: false,
+  };
+}
+
+function finalItems(p) {
+  return p.items.map(({ base, factor }) => {
+    const it = factor === 1 ? structuredClone(base) : scaleItem(base, factor);
+    if (factor !== 1) it.amount = `${it.amount} ×${factor}`;
+    return it;
+  });
+}
+
+async function renderAdd() {
+  if (!state.chat) state.chat = newChat();
+  const c = state.chat;
+  const recent = !c.turns.length && !c.proposal ? await recentEntries() : [];
+
+  const vs = state.voice;
+  const head = topbar(c.editingId ? 'Edit entry' : 'Log food',
+    h('button', { class: `btn small ${vs.on ? 'primary' : ''} voice-toggle`, 'aria-pressed': String(vs.on), onclick: toggleVoice }, micIcon(), vs.on ? ' Voice on' : ' Voice'),
+    (c.turns.length || c.proposal) ? h('button', {
+      class: 'btn small ghost', onclick: () => {
+        if ((c.turns.length || c.proposal?.dirty) && !confirm('Discard this conversation?')) return;
+        if (vs.on) stopVoice();
+        state.chat = newChat(); render();
+      },
+    }, c.editingId ? 'Cancel' : 'New') : null);
+
+  const when = h('div', { class: 'when' },
+    h('label', null, 'Date ', h('input', { type: 'date', value: c.date, onchange: e => { c.date = e.target.value || c.date; } })),
+    h('label', null, 'Time ', h('input', { type: 'time', value: c.time, onchange: e => { c.time = e.target.value || c.time; } })));
+
+  const thread = h('div', { class: 'thread', id: 'thread' });
+
+  if (!c.turns.length && !c.proposal) {
+    thread.append(h('div', { class: 'hint' },
+      h('p', null, 'Describe what you ate or drank, in your own words. Amounts help, but rough is fine.'),
+      h('p', { class: 'muted small' }, 'e.g. “2 eggs fried in a tsp of olive oil, a slice of sourdough with 20 g butter, black coffee”'),
+      MOCK ? h('p', { class: 'warn-text small' }, 'Mock mode: answers are canned, no AI is called.') : null));
+    if (recent.length) {
+      thread.append(h('div', { class: 'recent' },
+        h('h3', null, 'Log again'),
+        recent.map(e => h('button', { class: 'recent-item', onclick: () => { c.proposal = proposalFrom(e.items, e.meal, e.assumptions); c.sourceText = e.text; c.title = e.title; render(); } },
+          h('span', null, e.title || e.items.map(i => i.name).join(', ')),
+          h('span', { class: 'muted small' }, `${fmt(sumNutrient(e.items, 'calories').value, 'kcal')} kcal`)))));
+    }
+  }
+
+  const lastAssistantIdx = c.turns.map(t => t.role).lastIndexOf('assistant');
+  c.turns.forEach((t, i) => {
+    if (t.role === 'user') { thread.append(h('div', { class: 'bubble user' }, t.display ?? t.content)); return; }
+    const turn = t.turn;
+    const isLast = i === lastAssistantIdx;
+    const b = h('div', { class: 'bubble ai' }, turn.message || (turn.kind === 'proposal' ? 'Here is my estimate:' : ''));
+    if (turn.kind === 'question') {
+      b.append(h('div', { class: 'questions' }, turn.questions.map((q, qi) => h('div', { class: 'question' },
+        h('div', { class: 'q-text' }, q.question),
+        h('div', { class: 'chips' }, q.options.map(opt => h('button', {
+          class: `chip ${isLast && c.answers[qi] === opt ? 'selected' : ''}`,
+          disabled: !isLast || c.pending,
+          onclick: () => answerOption(turn, qi, opt),
+        }, opt)))))));
+      if (isLast && turn.questions.length > 1) {
+        const n = Object.keys(c.answers).length;
+        b.append(h('button', { class: 'btn small primary', disabled: !n || c.pending, onclick: () => sendAnswers(turn) }, `Send ${n} answer${n === 1 ? '' : 's'}`));
+      }
+    } else if (!isLast) {
+      const kcal = sumNutrient(turn.items, 'calories').value;
+      b.append(h('div', { class: 'muted small' }, `Proposed ${turn.items.length} items, ${fmt(kcal, 'kcal')} kcal (superseded)`));
+    }
+    if (t.cost !== undefined) b.append(h('div', { class: 'cost-note' }, t.cost === null ? 'cost: price not set' : `≈ ${fmtUSD(t.cost)}`));
+    thread.append(b);
+  });
+
+  if (c.pending) thread.append(h('div', { class: 'bubble ai pending' }, h('span', { class: 'dots' }, h('i'), h('i'), h('i')), ' estimating…'));
+  if (c.error) thread.append(h('div', { class: 'error-box' }, c.error, h('div', null, h('button', { class: 'btn small', onclick: () => go('settings') }, 'Settings'))));
+
+  if (c.proposal) thread.append(proposalCard(c));
+
+  const ta = h('textarea', {
+    id: 'composer', rows: 1, placeholder: c.proposal ? 'Correct or add something…' : 'What did you eat?',
+    value: c.draft, disabled: c.pending,
+    oninput: e => { c.draft = e.target.value; autoGrow(e.target); },
+    onkeydown: e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); } },
+  });
+  const dictating = !vs.on && vs.phase === 'listening';
+  const composer = h('div', { class: 'composer' }, ta,
+    !vs.on ? h('button', {
+      class: `mic ${dictating ? 'live' : ''}`, 'aria-label': dictating ? 'Stop dictation' : 'Dictate', disabled: c.pending,
+      onclick: () => listen({ dictation: true }),
+    }, micIcon()) : null,
+    h('button', { class: 'send', 'aria-label': 'Send', disabled: c.pending, onclick: () => send() }, '↑'));
+  const strip = dictating ? h('div', { class: 'dictation-strip' },
+    h('span', { class: 'rec-dot' }), h('span', { id: 'voice-interim' }, vs.interim || 'Listening…'),
+    h('button', { class: 'link small', onclick: () => vs.rec?.stop() }, 'done')) : null;
+
+  setTimeout(() => autoGrow(ta), 0);
+  return h('div', { class: `view add ${vs.on ? 'voice-on' : ''}` }, head, when, thread, vs.on ? voicePanel(c) : strip, composer);
+}
+
+function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`; }
+function scrollChatToEnd() { requestAnimationFrame(() => window.scrollTo({ top: document.body.scrollHeight })); }
+
+async function recentEntries() {
+  const from = addDays(isoDate(), -45);
+  const es = (await db.entriesBetween(from, isoDate())).sort((a, b) => (b.loggedAt || '').localeCompare(a.loggedAt || ''));
+  const seen = new Set(), out = [];
+  for (const e of es) {
+    const key = (e.title || e.items.map(i => i.name).join(', ')).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(e);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+function answerOption(turn, qi, opt) {
+  const c = state.chat;
+  if (turn.questions.length <= 1) { send(opt); return; }
+  c.answers[qi] = c.answers[qi] === opt ? undefined : opt;
+  if (c.answers[qi] === undefined) delete c.answers[qi];
+  render();
+}
+
+function sendAnswers(turn) {
+  const c = state.chat;
+  const lines = turn.questions.map((q, i) => c.answers[i] ? `${q.question} → ${c.answers[i]}` : null).filter(Boolean);
+  const extra = c.draft.trim();
+  c.draft = '';
+  send([...lines, extra].filter(Boolean).join('\n'));
+}
+
+async function send(textArg) {
+  const c = state.chat;
+  const text = (textArg ?? c.draft).trim();
+  if (!text || c.pending) return;
+  if (textArg === undefined) c.draft = '';
+
+  // The model only sees text, so tell it about context it can't otherwise see:
+  // an entry being edited, or manual edits made to its last proposal.
+  let content = text;
+  const wasDirty = !!c.proposal?.dirty;
+  if (c.proposal && (c.proposal.dirty || !c.turns.length)) {
+    const current = finalItems(c.proposal).map(it => ({ name: it.name, amount: it.amount, grams: it.grams, nutrients: compactNutrients(it.nutrients) }));
+    const why = !c.turns.length ? 'Here is an entry I logged before' : 'I edited your last proposal by hand; this is the current version';
+    content = `${why}:\n${JSON.stringify(current)}\n\n${text}`;
+    c.proposal.dirty = false;
+  }
+  c.turns.push({ role: 'user', content, display: text });
+  c.pending = true; c.error = null; c.answers = {};
+  render();
+
+  try {
+    const history = state.settings.sendHistory
+      ? historyLines(await db.entriesBetween(addDays(isoDate(), -60), isoDate()))
+      : [];
+    const now = `${new Date().toLocaleString('en-GB', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' })} (${timeZone() || 'local time'}); this entry will be logged on ${c.date} at ${c.time}`;
+    const conversation = c.turns.map(t => ({ role: t.role, content: t.content, raw: t.raw, provider: t.provider }));
+    let turnCost = 0, turnUnpriced = false;
+    const onUsage = async u => {
+      await recordUsage(u, 'log');
+      const cost = usageCost(u);
+      const cu = c.usage;
+      cu.requests++; cu.input += u.input + (u.cacheRead || 0) + (u.cacheWrite || 0); cu.output += u.output;
+      if (cost === null) { cu.unpriced++; turnUnpriced = true; } else { cu.cost += cost; turnCost += cost; }
+      if (!cu.models.includes(u.model)) cu.models.push(u.model);
+    };
+    const res = MOCK
+      ? await new Promise(r => setTimeout(() => r(mockTurn({ settings: state.settings, conversation, onUsage })), 700))
+      : await runTurn({ settings: state.settings, keys: state.keys, conversation, history, now, onUsage });
+    c.turns.push({ role: 'assistant', content: res.text, raw: res.raw, provider: res.provider, model: res.model, turn: res.turn, cost: turnUnpriced ? null : turnCost });
+    if (res.turn.kind === 'proposal') {
+      c.proposal = proposalFrom(res.turn.items, res.turn.meal || c.proposal?.meal, res.turn.assumptions);
+      c.source = { provider: res.provider, model: res.model };
+    }
+  } catch (err) {
+    // Roll back the user turn so it can be retried, and put the text back in the box.
+    c.turns.pop();
+    if (c.proposal) c.proposal.dirty = wasDirty;
+    if (textArg === undefined) c.draft = text;
+    c.error = humanError(err);
+  } finally {
+    c.pending = false;
+    if (state.view === 'add') render();
+  }
+  if (state.voice.on && state.chat === c && state.view === 'add') {
+    const last = c.turns[c.turns.length - 1];
+    if (c.error) say('Sorry, that did not work. ' + (c.error.length < 120 ? c.error : 'Check the message on screen.'));
+    else if (last?.role === 'assistant') sayThenListen(speechFor(last.turn));
+  }
+}
+
+// ---------------------------------------------------------------- Voice
+
+function micIcon() {
+  return s('svg', { viewBox: '0 0 24 24', class: 'mic-icon', 'aria-hidden': 'true' },
+    s('rect', { x: 9, y: 3, width: 6, height: 11, rx: 3 }),
+    s('path', { d: 'M5.5 11a6.5 6.5 0 0 0 13 0 M12 17.5V21 M8.5 21h7' }));
+}
+
+// What to say for an AI turn: the model's own spoken version, or one built from the data.
+function speechFor(turn) {
+  if (turn.speech) return turn.speech;
+  if (turn.kind === 'question') {
+    return [turn.message, ...turn.questions.map(q => `${q.question} ${q.options.length ? `For example: ${q.options.slice(0, 3).join(', ')}.` : ''}`)].join(' ');
+  }
+  const kcal = sumNutrient(turn.items, 'calories').value;
+  const items = turn.items.map(it => `${it.name}, ${fmt(it.nutrients.calories, 'kcal')} calories`).join('; ');
+  return `${items}. Total ${fmt(kcal, 'kcal')} calories. Should I log it?`;
+}
+
+async function getMicStream() {
+  const vs = state.voice;
+  if (!vs.stream || vs.stream.getTracks().every(t => t.readyState === 'ended')) {
+    vs.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  }
+  return vs.stream;
+}
+
+function releaseMic() {
+  state.voice.stream?.getTracks().forEach(t => t.stop());
+  state.voice.stream = null;
+}
+
+function setVoicePhase(phase) {
+  state.voice.phase = phase;
+  if (phase !== 'listening') state.voice.interim = '';
+  if (state.view === 'add') render();
+}
+
+function makeRecognizer() {
+  const v = state.settings.voice;
+  return createRecognizer({
+    engine: v.engine, lang: resolveLang(v.lang), key: state.keys.openai, model: v.openaiModel,
+    getStream: getMicStream,
+    onInterim: t => {
+      state.voice.interim = t;
+      const el = document.getElementById('voice-interim');
+      if (el) el.textContent = t;
+    },
+    onLevel: l => document.getElementById('voice-level')?.style.setProperty('--level', String(l)),
+    onUsage: async u => {
+      await recordUsage(u, 'voice');
+      const cu = state.chat?.usage;
+      const cost = usageCost(u);
+      if (cu) {
+        cu.requests++;
+        if (cost === null) cu.unpriced++; else cu.cost += cost;
+        if (!cu.models.includes(u.model)) cu.models.push(u.model);
+      }
+    },
+  });
+}
+
+// Listen once. In dictation mode the text goes into the box; in voice mode it drives the chat.
+// Tapping again while listening means "I'm done talking".
+async function listen({ dictation = false, auto = false } = {}) {
+  const vs = state.voice;
+  if (vs.phase === 'listening') { vs.rec?.stop(); return; }
+  if (vs.phase === 'speaking') cancelSpeech();
+  const session = vs.session;
+  let rec;
+  try { rec = makeRecognizer(); } catch (e) { voiceFail(e, auto); return; }
+  vs.rec = rec; vs.hint = '';
+  setVoicePhase('listening');
+  let text;
+  try {
+    text = await rec.start();
+  } catch (e) {
+    vs.rec = null;
+    if (session === vs.session) voiceFail(e, auto);
+    return;
+  }
+  vs.rec = null;
+  if (session !== vs.session) return; // voice mode was switched off meanwhile
+  setVoicePhase('idle');
+  if (!text) {
+    if (vs.on) { vs.hint = 'I didn’t catch that. Tap the mic to try again.'; render(); }
+    return;
+  }
+  await handleSpoken(text, dictation);
+}
+
+function voiceFail(err, auto) {
+  const vs = state.voice;
+  vs.phase = 'idle';
+  // iOS may refuse to start listening without a tap; that's expected in hands-free mode.
+  if (auto && /not-allowed|service-not-allowed/.test(err.code || '')) vs.hint = 'Tap the mic to answer.';
+  else vs.hint = err.message || String(err);
+  if (!vs.on) toast(vs.hint, 'error');
+  if (state.view === 'add') render();
+}
+
+async function handleSpoken(text, dictation) {
+  const c = state.chat;
+  if (dictation && !state.voice.on) {
+    c.draft = c.draft ? `${c.draft} ${text}` : text;
+    if (state.settings.voice.autoSend) send(); else render();
+    return;
+  }
+  const cmd = voiceCommand(text);
+  if (cmd === 'cancel') {
+    state.chat = newChat();
+    render();
+    sayThenListen('OK, starting over. What did you eat?');
+    return;
+  }
+  if (cmd === 'accept' && c.proposal && c.proposal.items.length) {
+    const kcal = sumNutrient(finalItems(c.proposal), 'calories').value;
+    const v = state.settings.voice;
+    await acceptProposal();   // navigates to the diary, which ends voice mode
+    if (v.speak) speak(`Logged, ${fmt(kcal, 'kcal')} calories.`, { lang: resolveLang(v.lang).startsWith('en') ? resolveLang(v.lang) : 'en-US', voiceURI: v.voiceURI, rate: v.rate });
+    return;
+  }
+  send(text);
+}
+
+async function say(text) {
+  const v = state.settings.voice;
+  const vs = state.voice;
+  if (!vs.on || !v.speak || !text) return;
+  setVoicePhase('speaking');
+  await speak(text, { lang: langForText(text, resolveLang(v.lang)), voiceURI: v.voiceURI, rate: v.rate });
+  if (vs.phase === 'speaking') setVoicePhase('idle');
+}
+
+async function sayThenListen(text) {
+  const vs = state.voice;
+  const session = vs.session;
+  await say(text);
+  if (vs.on && session === vs.session && state.view === 'add' && state.settings.voice.handsFree && vs.phase === 'idle' && !state.chat.pending) {
+    listen({ auto: true });
+  }
+}
+
+function toggleVoice() {
+  const vs = state.voice;
+  if (vs.on) { stopVoice(); render(); return; }
+  const sup = voiceSupport();
+  const engine = state.settings.voice.engine;
+  if (engine === 'device' && !sup.device && !(sup.openai && state.keys.openai)) {
+    toast('This browser has no built-in speech recognition. Choose OpenAI transcription in Settings → AI → Voice.', 'error');
+    return;
+  }
+  vs.on = true; vs.session++; vs.hint = '';
+  unlockSpeech(); // must happen inside the tap on iOS
+  const c = state.chat;
+  const last = [...c.turns].reverse().find(t => t.role === 'assistant');
+  const opener = c.proposal
+    ? (last?.turn.kind === 'proposal' ? speechFor(last.turn) : 'Should I log this, or change something?')
+    : last ? speechFor(last.turn) : 'What did you eat?';
+  render();
+  // Start listening from inside this tap too (iOS needs the gesture), unless we speak first.
+  if (!state.settings.voice.speak) listen();
+  else sayThenListen(opener);
+}
+
+function stopVoice() {
+  const vs = state.voice;
+  vs.on = false; vs.session++;
+  cancelSpeech();
+  vs.rec?.abort(); vs.rec = null;
+  vs.phase = 'idle'; vs.interim = ''; vs.hint = '';
+  releaseMic();
+}
+
+function voicePanel(c) {
+  const vs = state.voice;
+  const phase = c.pending ? 'thinking' : vs.phase;
+  const label = {
+    idle: 'Tap to talk',
+    listening: 'Listening… tap when done',
+    speaking: 'Speaking… tap to interrupt',
+    thinking: 'Thinking…',
+  }[phase];
+  return h('div', { class: `voice-panel ${phase}` },
+    h('button', {
+      class: 'voice-mic', id: 'voice-level', 'aria-label': label, disabled: phase === 'thinking',
+      onclick: () => {
+        if (phase === 'speaking') { cancelSpeech(); listen(); } else listen();
+      },
+    }, micIcon()),
+    h('div', { class: 'voice-text' },
+      h('div', { class: 'voice-label' }, label),
+      h('div', { id: 'voice-interim', class: 'voice-interim' }, phase === 'listening' ? (vs.interim || '…') : vs.hint),
+      c.proposal && phase !== 'listening' ? h('div', { class: 'muted small' }, 'Say “log it” to save, “cancel” to start over, or say what to change.') : null));
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && state.voice.on) { stopVoice(); if (state.view === 'add') render(); }
+});
+
+function compactNutrients(n) {
+  return Object.fromEntries(Object.entries(n || {}).filter(([, v]) => v !== null).map(([k, v]) => [k, Math.round(v * 100) / 100]));
+}
+
+function humanError(err) {
+  const m = String(err?.message || err);
+  if (/Failed to fetch|NetworkError|Load failed/i.test(m)) return 'Network error: could not reach the AI provider. Check your connection (and, for OpenAI-compatible endpoints, that the URL allows browser requests).';
+  if (/^401|invalid x-api-key|Incorrect API key/i.test(m)) return 'The API key was rejected. Check it in Settings.';
+  return m;
+}
+
+function proposalCard(c) {
+  const p = c.proposal;
+  const all = allNutrients(state.settings);
+  const tracked = all.filter(n => n.tracked);
+  const cols = c.showAll ? all : tracked;
+  const totalCells = {};
+  const rowCells = [];   // rowCells[i][id] = input
+
+  const refreshTotals = () => {
+    const items = finalItems(p);
+    for (const n of cols) {
+      const sum = sumNutrient(items, n.id);
+      totalCells[n.id].textContent = fmt(sum.value, n.unit) + (sum.value !== null && sum.known < sum.total ? '+' : '');
+    }
+  };
+
+  const numInput = (value, oninput, label) => h('input', {
+    type: 'number', inputmode: 'decimal', step: 'any', class: 'cell-input', 'aria-label': label,
+    value: value === null || value === undefined ? '' : String(Math.round(value * 100) / 100),
+    oninput,
+  });
+
+  const rows = p.items.map((row, i) => {
+    rowCells[i] = {};
+    const cells = cols.map(n => {
+      const v = row.base.nutrients[n.id];
+      const inp = numInput(v === null || v === undefined ? null : v * row.factor, e => {
+        const raw = e.target.value.trim();
+        row.base.nutrients[n.id] = raw === '' ? null : Number(raw) / row.factor;
+        p.dirty = true; refreshTotals();
+      }, `${row.base.name} ${n.label}`);
+      rowCells[i][n.id] = inp;
+      return h('td', null, inp);
+    });
+    const factorInput = h('input', {
+      type: 'number', inputmode: 'decimal', step: '0.25', min: '0', class: 'cell-input factor', value: String(row.factor), 'aria-label': 'Portion multiplier',
+      oninput: e => {
+        const f = Number(e.target.value);
+        if (!(f > 0)) return;
+        row.factor = f; p.dirty = true;
+        for (const n of cols) {
+          const v = row.base.nutrients[n.id];
+          rowCells[i][n.id].value = v === null || v === undefined ? '' : String(Math.round(v * f * 100) / 100);
+        }
+        grams.textContent = row.base.grams ? `${Math.round(row.base.grams * f)} g` : '';
+        refreshTotals();
+      },
+    });
+    const grams = h('span', null, row.base.grams ? `${Math.round(row.base.grams * row.factor)} g` : '');
+    return h('tr', null,
+      h('td', { class: 'sticky' },
+        h('textarea', { class: 'name-input', rows: 2, value: row.base.name, 'aria-label': 'Item name', oninput: e => { row.base.name = e.target.value.replace(/\n/g, ' '); p.dirty = true; } }),
+        h('div', { class: 'muted small item-meta' },
+          h('div', null, row.base.amount, grams.textContent ? ' · ' : '', grams),
+          row.base.confidence && row.base.confidence !== 'high' ? h('div', { class: `conf ${row.base.confidence}` }, `${row.base.confidence} confidence`) : null),
+        h('div', { class: 'item-tools' },
+          h('label', { class: 'small muted' }, '× ', factorInput),
+          h('button', { class: 'link danger small', onclick: () => { p.items.splice(i, 1); p.dirty = true; render(); } }, 'remove'))),
+      cells);
+  });
+
+  const totalsRow = h('tr', { class: 'totals' }, h('td', { class: 'sticky' }, 'Total'),
+    cols.map(n => { const td = h('td', null); totalCells[n.id] = td; return td; }));
+  refreshTotals();
+
+  const mealSelect = h('select', { onchange: e => { p.meal = e.target.value || null; } },
+    h('option', { value: '' }, '— meal —'),
+    [...new Set([...state.settings.meals, ...(p.meal ? [p.meal] : [])])].map(m => h('option', { value: m, selected: m === p.meal }, m)));
+
+  return h('section', { class: 'card proposal' },
+    h('div', { class: 'proposal-head' },
+      h('h2', null, c.editingId ? 'Entry' : 'Proposed entry'),
+      h('label', { class: 'small' }, h('input', { type: 'checkbox', checked: c.showAll, onchange: e => { c.showAll = e.target.checked; render(); } }), ' all nutrients')),
+    h('div', { class: 'table-wrap' }, h('table', { class: 'ntable editable' },
+      h('thead', null, h('tr', null, h('th', { class: 'sticky' }, 'Item'), cols.map(n => h('th', null, n.label, h('div', { class: 'unit' }, n.unit))))),
+      h('tbody', null, rows, totalsRow))),
+    p.assumptions?.length ? h('details', { class: 'assumptions-box' },
+      h('summary', null, `Assumptions (${p.assumptions.length})`),
+      h('ul', null, p.assumptions.map(a => h('li', null, a)))) : null,
+    h('p', { class: 'muted small' }, 'Values are AI estimates. Tap any number to correct it; “+” on a total means some items had no value for that nutrient.'),
+    c.usage.requests ? h('p', { class: 'muted small' }, `AI cost of this entry so far: ${chatCostText(c.usage)} (${c.usage.requests} request${c.usage.requests === 1 ? '' : 's'})`) : null,
+    h('div', { class: 'proposal-actions' },
+      h('label', null, 'Meal ', mealSelect),
+      h('button', { class: 'btn primary', disabled: !p.items.length || c.pending, onclick: () => acceptProposal() }, c.editingId ? 'Save changes' : 'Accept & log')));
+}
+
+async function acceptProposal() {
+  const c = state.chat, p = c.proposal;
+  const items = finalItems(p);
+  const firstUser = c.turns.find(t => t.role === 'user');
+  const userText = c.turns.filter(t => t.role === 'user').map(t => t.display ?? t.content);
+  const [hh, mm] = (c.time || '12:00').split(':').map(Number);
+  const when = parseDate(c.date); when.setHours(hh, mm, 0, 0);
+  const prev = c.editingEntry;
+  const entry = {
+    id: c.editingId || (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`),
+    date: c.date,
+    time: c.time,
+    loggedAt: localTimestamp(when),
+    timeZone: timeZone(),
+    meal: p.meal,
+    title: firstUser ? (c.title && c.editingId ? c.title : titleFrom(firstUser.display ?? firstUser.content, items)) : (c.title || titleFrom('', items)),
+    text: prev?.text || c.sourceText || userText.join(' / ') || '',
+    conversation: userText.length ? [...(prev?.conversation || []), ...userText] : (prev?.conversation || []),
+    items,
+    assumptions: p.assumptions || [],
+    source: c.source || prev?.source || null,
+    ai: mergeAI(prev?.ai, c.usage),
+    createdAt: prev?.createdAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  await db.putEntry(entry);
+  state.date = c.date;
+  state.chat = newChat();
+  toast(c.editingId ? 'Saved' : `Logged ${fmt(sumNutrient(items, 'calories').value, 'kcal')} kcal`);
+  go('diary');
+}
+
+function chatCostText(u) {
+  if (u.unpriced && !u.cost) return 'price not set';
+  return `≈ ${fmtUSD(u.cost)}${u.unpriced ? ' + unpriced' : ''}`;
+}
+
+function mergeAI(prev, u) {
+  if (!u?.requests) return prev || null;
+  const p = prev || { requests: 0, input: 0, output: 0, cost: 0, unpriced: 0, models: [] };
+  return {
+    requests: p.requests + u.requests, input: p.input + u.input, output: p.output + u.output,
+    cost: Math.round((p.cost + u.cost) * 1e6) / 1e6, unpriced: (p.unpriced || 0) + u.unpriced,
+    models: [...new Set([...(p.models || []), ...u.models])],
+  };
+}
+
+function titleFrom(text, items) {
+  const t = text.replace(/\s+/g, ' ').trim();
+  if (t && t.length <= 60) return t;
+  return items.map(i => i.name).join(', ').slice(0, 80);
+}
+
+// ---------------------------------------------------------------- Summary
+
+function presetRange(preset) {
+  const today = isoDate();
+  switch (preset) {
+    case '7': return [addDays(today, -6), today];
+    case '30': return [addDays(today, -29), today];
+    case '90': return [addDays(today, -89), today];
+    case 'month': return [`${today.slice(0, 7)}-01`, today];
+    case 'lastmonth': {
+      const d = parseDate(`${today.slice(0, 7)}-01`); d.setDate(0);
+      const end = isoDate(d);
+      return [`${end.slice(0, 7)}-01`, end];
+    }
+    default: return [state.summary.from, state.summary.to];
+  }
+}
+
+async function renderSummary() {
+  const sm = state.summary;
+  const all = allNutrients(state.settings);
+  const tracked = all.filter(n => n.tracked);
+  if (!tracked.find(n => n.id === sm.metric)) sm.metric = tracked[0]?.id || 'calories';
+  const entries = await db.entriesBetween(sm.from, sm.to);
+  const days = dailyTotals(entries, sm.from, sm.to, all.map(n => n.id));
+  const logged = days.filter(d => d.logged);
+  const rows = rangeSummary(days, tracked, goalStatus);
+
+  const presets = [['7', '7 days'], ['30', '30 days'], ['90', '90 days'], ['month', 'This month'], ['lastmonth', 'Last month'], ['custom', 'Custom']];
+  const presetBar = h('div', { class: 'chips scroll' }, presets.map(([k, label]) => h('button', {
+    class: `chip ${sm.preset === k ? 'selected' : ''}`,
+    onclick: () => { sm.preset = k; if (k !== 'custom') [sm.from, sm.to] = presetRange(k); render(); },
+  }, label)));
+
+  const custom = sm.preset === 'custom' ? h('div', { class: 'when' },
+    h('label', null, 'From ', h('input', { type: 'date', value: sm.from, max: sm.to, onchange: e => { if (e.target.value) { sm.from = e.target.value; render(); } } })),
+    h('label', null, 'To ', h('input', { type: 'date', value: sm.to, min: sm.from, onchange: e => { if (e.target.value) { sm.to = e.target.value; render(); } } }))) : null;
+
+  const metric = tracked.find(n => n.id === sm.metric);
+  const metricRow = rows.find(r => r.id === sm.metric);
+  const metricSelect = h('select', { class: 'metric-select', 'aria-label': 'Chart nutrient', onchange: e => { sm.metric = e.target.value; render(); } },
+    tracked.map(n => h('option', { value: n.id, selected: n.id === sm.metric }, `${n.label} (${n.unit})`)));
+
+  const overview = h('section', { class: 'card' },
+    h('div', { class: 'stat-row' },
+      h('div', { class: 'stat' }, h('div', { class: 'stat-num' }, `${logged.length}`, h('span', { class: 'muted' }, ` / ${days.length}`)), h('div', { class: 'muted small' }, 'days logged')),
+      metricRow ? h('div', { class: 'stat' }, h('div', { class: 'stat-num' }, fmt(metricRow.avg, metric.unit), h('span', { class: 'muted small' }, ` ${metric.unit}`)), h('div', { class: 'muted small' }, `avg ${metric.label.toLowerCase()} / logged day`)) : null,
+      metricRow && metricRow.judged ? h('div', { class: 'stat' }, h('div', { class: 'stat-num' }, `${metricRow.onGoal}`, h('span', { class: 'muted' }, ` / ${metricRow.judged}`)), h('div', { class: 'muted small' }, 'days on goal')) : null),
+    h('div', { class: 'chart-head' }, metricSelect),
+    metric ? barChart(days, metric) : null,
+    h('p', { class: 'muted small' }, 'Averages count logged days only: a day with nothing logged means “not logged”, not “ate nothing”.'));
+
+  const table = h('section', { class: 'card' },
+    h('h2', null, 'Daily averages'),
+    h('div', { class: 'table-wrap' }, h('table', { class: 'stable' },
+      h('thead', null, h('tr', null, h('th', null, 'Nutrient'), h('th', null, 'Avg / day'), h('th', null, 'Goal'), h('th', null, 'On goal'))),
+      h('tbody', null, rows.map(r => {
+        const st = goalStatus(r.avg, r.goal, r.goalType);
+        return h('tr', { class: r.id === sm.metric ? 'current' : '', onclick: () => { sm.metric = r.id; render(); } },
+          h('td', null, r.label),
+          h('td', null, `${fmt(r.avg, r.unit)} ${r.unit}`, r.daysWithValue < logged.length && r.avg !== null ? h('span', { class: 'muted small' }, ` (${r.daysWithValue}d)`) : null,
+            st ? h('span', { class: `status-dot ${st}`, title: STATUS_TEXT[st] }, ` ${STATUS_TEXT[st].split(' ')[0]}`) : null),
+          h('td', { class: 'muted' }, goalLabel(r)),
+          h('td', null, r.judged ? `${r.onGoal}/${r.judged}` : '–'));
+      })))));
+
+  const split = mealSplit(entries, state.settings.meals);
+  const splitCard = split.length ? h('section', { class: 'card' },
+    h('h2', null, 'Calories by meal'),
+    split.map(m => h('div', { class: 'split-row' },
+      h('div', { class: 'nr-head' }, h('span', null, m.meal), h('span', { class: 'muted' }, `${Math.round(m.share * 100)}% · ${fmt(logged.length ? m.value / logged.length : null, 'kcal')} kcal/day`)),
+      h('div', { class: 'bar' }, h('div', { class: 'bar-fill', style: { width: `${m.share * 100}%` } }))))) : null;
+
+  const foods = topFoods(entries, sm.metric);
+  const foodsCard = foods.length && metric ? h('section', { class: 'card' },
+    h('h2', null, `Top sources of ${metric.label.toLowerCase()}`),
+    h('ol', { class: 'food-list' }, foods.map(f => h('li', null,
+      h('span', { class: 'food-name' }, f.name, h('span', { class: 'muted small' }, `  ×${f.count}`)),
+      h('span', { class: 'food-val' }, `${fmt(f.value, metric.unit)} ${metric.unit}`))))) : null;
+
+  return h('div', { class: 'view summary' },
+    topbar('Trends'),
+    presetBar, custom,
+    h('div', { class: 'muted small range-label' }, `${prettyDate(sm.from)} – ${prettyDate(sm.to)}`),
+    overview, table, splitCard, foodsCard);
+}
+
+function barChart(days, n) {
+  const W = Math.max(280, Math.min(document.getElementById('main').clientWidth - 32, 720));
+  const H = 180, padL = 40, padR = 8, padT = 10, padB = 24;
+  const vals = days.map(d => d.totals[n.id].value);
+  const maxV = Math.max(n.goal || 0, ...vals.filter(v => v !== null), 1);
+  const nice = niceMax(maxV * 1.05);
+  const y = v => padT + (H - padT - padB) * (1 - v / nice);
+  const slot = (W - padL - padR) / days.length;
+  const gap = slot > 6 ? 2 : slot > 3 ? 1 : 0;
+  const bw = Math.max(slot - gap, 1);
+  const rx = Math.min(4, bw / 2);
+
+  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: 'chart', role: 'img', 'aria-label': `${n.label} per day` });
+  for (let i = 0; i <= 4; i++) {
+    const v = (nice / 4) * i;
+    svg.append(s('line', { x1: padL, x2: W - padR, y1: y(v), y2: y(v), class: 'grid' }));
+    svg.append(s('text', { x: padL - 6, y: y(v) + 4, class: 'axis', 'text-anchor': 'end' }, fmt(v, n.unit)));
+  }
+  days.forEach((d, i) => {
+    const v = d.totals[n.id].value;
+    const x = padL + i * slot + gap / 2;
+    if (v === null || v <= 0) {
+      if (!d.logged) svg.append(s('rect', { x, y: H - padB - 2, width: bw, height: 2, class: 'nolog' }));
+      return;
+    }
+    const top = y(v), base = H - padB, hgt = Math.max(base - top, 1);
+    // Rounded top, square base: a path with only the top corners rounded.
+    const r = Math.min(rx, hgt);
+    svg.append(s('path', {
+      class: 'barmark',
+      d: `M${x},${base} L${x},${top + r} Q${x},${top} ${x + r},${top} L${x + bw - r},${top} Q${x + bw},${top} ${x + bw},${top + r} L${x + bw},${base} Z`,
+    }));
+  });
+  if (n.goal && n.goalType !== 'none') {
+    svg.append(s('line', { x1: padL, x2: W - padR, y1: y(n.goal), y2: y(n.goal), class: 'goal-line' }));
+    svg.append(s('text', { x: W - padR, y: y(n.goal) - 4, class: 'axis goal-label', 'text-anchor': 'end' }, `goal ${fmt(n.goal, n.unit)}`));
+  }
+  // x labels: first, middle, last
+  const idxs = [...new Set([0, Math.floor((days.length - 1) / 2), days.length - 1])];
+  for (const i of idxs) {
+    const d = parseDate(days[i].date);
+    svg.append(s('text', { x: padL + i * slot + slot / 2, y: H - 6, class: 'axis', 'text-anchor': i === 0 ? 'start' : i === days.length - 1 ? 'end' : 'middle' },
+      d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })));
+  }
+
+  const hover = s('rect', { class: 'hover-band', y: padT, height: H - padT - padB, width: slot, x: -100 });
+  svg.insertBefore(hover, svg.firstChild);
+  const tip = h('div', { class: 'tooltip', hidden: true });
+  const wrap = h('div', { class: 'chart-wrap' }, svg, tip);
+  const onMove = ev => {
+    const rect = svg.getBoundingClientRect();
+    const px = (ev.clientX - rect.left) * (W / rect.width);
+    const i = Math.floor((px - padL) / slot);
+    if (i < 0 || i >= days.length) { tip.hidden = true; hover.setAttribute('x', -100); return; }
+    const d = days[i], t = d.totals[n.id];
+    hover.setAttribute('x', padL + i * slot);
+    tip.hidden = false;
+    tip.replaceChildren(
+      h('div', { class: 'tip-date' }, parseDate(d.date).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })),
+      h('div', null, d.logged ? `${fmt(t.value, n.unit)} ${n.unit}${t.value !== null && t.known < t.total ? ' (partial)' : ''}` : 'not logged'),
+      n.goal && d.logged ? h('div', { class: 'muted' }, goalLabel(n)) : null);
+    const left = ((padL + i * slot + slot / 2) / W) * rect.width;
+    tip.style.left = `${Math.min(Math.max(left, 60), rect.width - 60)}px`;
+  };
+  svg.addEventListener('pointermove', onMove);
+  svg.addEventListener('pointerdown', onMove);
+  svg.addEventListener('pointerleave', () => { tip.hidden = true; hover.setAttribute('x', -100); });
+  return wrap;
+}
+
+function niceMax(v) {
+  const p = 10 ** Math.floor(Math.log10(v));
+  for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p;
+  return 10 * p;
+}
+
+// ---------------------------------------------------------------- Settings
+
+async function renderSettings() {
+  const st = state.settings;
+  const provider = st.provider;
+  const field = (label, control, hint) => h('label', { class: 'field' }, h('span', { class: 'field-label' }, label), control, hint ? h('span', { class: 'muted small' }, hint) : null);
+
+  const aiCard = () => h('section', { class: 'card' },
+    h('h2', null, 'Provider & model'),
+    field('Provider', h('select', { onchange: async e => { st.provider = e.target.value; await saveSettings(); render(); } },
+      Object.entries(PROVIDERS).map(([k, p]) => h('option', { value: k, selected: k === provider }, p.label)))),
+    field('Model', h('input', {
+      list: 'model-list', value: st.models[provider] || '', placeholder: 'model id', autocapitalize: 'off', spellcheck: 'false',
+      onchange: async e => { st.models[provider] = e.target.value.trim(); await saveSettings(); },
+    }), provider === 'anthropic' ? 'Opus is the most accurate; Sonnet and Haiku are faster and cheaper.' : null),
+    h('datalist', { id: 'model-list' }, PROVIDERS[provider].models.map(m => h('option', { value: m }))),
+    priceEditor(st.models[provider]),
+    provider === 'compatible' ? field('Base URL', h('input', {
+      value: st.compatibleBaseUrl, autocapitalize: 'off', spellcheck: 'false', inputmode: 'url',
+      onchange: async e => { st.compatibleBaseUrl = e.target.value.trim(); await saveSettings(); },
+    }), 'Must accept browser (CORS) requests, e.g. https://openrouter.ai/api/v1') : null,
+    provider === 'anthropic' ? field('Effort', h('select', { onchange: async e => { st.effort = e.target.value; await saveSettings(); } },
+      ['low', 'medium', 'high'].map(v => h('option', { value: v, selected: v === st.effort }, v))), 'Higher is slower and more careful.') : null,
+    field('API key', h('input', {
+      type: 'password', value: state.keys[provider] || '', placeholder: provider === 'anthropic' ? 'sk-ant-…' : 'sk-…', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
+      onchange: async e => { state.keys[provider] = e.target.value.trim(); await saveKeys(); toast('Key saved on this device'); },
+    }), 'Stored only on this device and sent only to the provider. Use a dedicated key with a spending limit.'),
+    h('div', { class: 'row' }, h('button', { class: 'btn small', onclick: testConnection }, 'Test connection'), h('span', { id: 'test-result', class: 'small muted' })));
+
+  const aboutCard = () => h('section', { class: 'card' },
+    h('h2', null, 'Context for the AI'),
+    field('About you and your usual foods', h('textarea', {
+      rows: 4, value: st.userContext,
+      placeholder: 'e.g. Which country you shop in and your usual brands. "Cottage" means 5% cottage cheese. "My shake" is 30 g whey + 250 ml soy milk. I cook with olive oil.',
+      onchange: async e => { st.userContext = e.target.value; await saveSettings(); },
+    }), 'Sent with every request. Helps the AI resolve brands and your shorthand.'),
+    h('label', { class: 'check' }, h('input', {
+      type: 'checkbox', checked: st.sendHistory, onchange: async e => { st.sendHistory = e.target.checked; await saveSettings(); },
+    }), ' Send my recently logged foods (names and macros, last 60 days) so repeat foods get consistent values'));
+
+  // Nutrients: tracked (ordered, with goals) then the rest grouped.
+  const all = allNutrients(st);
+  const tracked = all.filter(n => n.tracked);
+  const untracked = all.filter(n => !n.tracked);
+  const move = async (id, dir) => {
+    const ids = tracked.map(n => n.id);
+    const i = ids.indexOf(id), j = i + dir;
+    if (j < 0 || j >= ids.length) return;
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+    st.order = [...ids, ...st.order.filter(x => !ids.includes(x))];
+    await saveSettings(); render();
+  };
+  const setN = async (id, patch, rerender = false) => { st.nutrients[id] = { ...st.nutrients[id], ...patch }; await saveSettings(); if (rerender) render(); };
+
+  const nutrientsCard = () => h('section', { class: 'card' },
+    h('h2', null, 'Nutrients & goals'),
+    h('p', { class: 'muted small' }, 'Tracked nutrients appear in the diary, in proposals and in trends. The AI estimates every nutrient regardless, so turning one on later still shows past data.'),
+    h('div', { class: 'goal-list' }, tracked.map((n, i) => h('div', { class: 'goal-row' },
+      h('div', { class: 'goal-name' },
+        h('input', { type: 'checkbox', checked: true, 'aria-label': `Track ${n.label}`, onchange: () => setN(n.id, { tracked: false }, true) }),
+        h('span', null, n.label, h('span', { class: 'muted small' }, ` ${n.unit}`))),
+      h('div', { class: 'goal-controls' },
+        h('select', { 'aria-label': `${n.label} goal type`, onchange: e => setN(n.id, { goalType: e.target.value }, true) },
+          [['none', 'no goal'], ['max', 'at most'], ['min', 'at least'], ['target', 'about']].map(([v, l]) => h('option', { value: v, selected: v === n.goalType }, l))),
+        n.goalType !== 'none' ? h('input', {
+          type: 'number', inputmode: 'decimal', step: 'any', class: 'goal-input', value: n.goal ?? '', 'aria-label': `${n.label} goal`,
+          onchange: e => setN(n.id, { goal: e.target.value === '' ? null : Number(e.target.value) }),
+        }) : null,
+        h('button', { class: 'icon-btn small', 'aria-label': 'Move up', disabled: i === 0, onclick: () => move(n.id, -1) }, '↑'),
+        h('button', { class: 'icon-btn small', 'aria-label': 'Move down', disabled: i === tracked.length - 1, onclick: () => move(n.id, 1) }, '↓'))))),
+    h('details', { class: 'more' },
+      h('summary', null, `Add nutrients (${untracked.length} available)`),
+      h('div', { class: 'chips wrap' }, untracked.map(n => h('button', { class: 'chip', onclick: () => setN(n.id, { tracked: true }, true) }, `+ ${n.label}`))),
+      customNutrientForm()));
+
+  const mealsCard = () => h('section', { class: 'card' },
+    h('h2', null, 'Meals'),
+    field('Meal names (comma-separated, in order)', h('input', {
+      value: st.meals.join(', '),
+      onchange: async e => {
+        const meals = e.target.value.split(',').map(x => x.trim()).filter(Boolean);
+        if (meals.length) { st.meals = meals; await saveSettings(); toast('Meals saved'); }
+      },
+    })));
+
+  const dataCard = async () => {
+  const persisted = navigator.storage?.persisted ? await navigator.storage.persisted() : null;
+  const count = (await db.allEntries()).length;
+  const fileInput = h('input', { type: 'file', accept: 'application/json,.json', hidden: true, onchange: e => importJSON(e.target.files[0]) });
+  return h('section', { class: 'card' },
+    h('h2', null, 'Your data'),
+    h('p', { class: 'muted small' }, `${count} entries stored on this device. ${persisted ? 'Storage is persistent.' : 'Storage may be cleared by the browser if space runs low; install the app to the home screen and export backups.'}`),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn small', onclick: exportJSON }, 'Export backup (JSON)'),
+      h('button', { class: 'btn small', onclick: exportDailyCSV }, 'Daily totals (CSV)'),
+      h('button', { class: 'btn small', onclick: exportItemsCSV }, 'All items (CSV)'),
+      h('button', { class: 'btn small', onclick: () => fileInput.click() }, 'Import backup'),
+      fileInput),
+    h('div', { class: 'btn-row' }, h('button', { class: 'btn small danger', onclick: deleteAll }, 'Delete all entries')));
+  };
+
+  const tab = SETTINGS_TABS.some(t => t.id === state.settingsTab) ? state.settingsTab : defaultSettingsTab();
+  state.settingsTab = tab;
+  const content = {
+    goals: () => [nutrientsCard(), mealsCard()],
+    ai: () => [aiCard(), voiceCard(), aboutCard()],
+    cost: async () => [await usageCard()],
+    data: async () => [await dataCard(), h('p', { class: 'muted small center' }, `Food Log ${APP_VERSION}${MOCK ? ' · mock mode' : ''}`)],
+  }[tab];
+
+  const noKey = !state.keys[provider] && !MOCK;
+  const tabs = h('div', { class: 'segmented', role: 'tablist', 'aria-label': 'Settings sections' },
+    SETTINGS_TABS.map(t => h('button', {
+      role: 'tab', 'aria-selected': String(t.id === tab), class: t.id === tab ? 'active' : '',
+      onclick: () => {
+        if (t.id === state.settingsTab) return;
+        state.settingsTab = t.id;
+        history.replaceState(null, '', `#settings/${t.id}`);
+        render().then(() => window.scrollTo({ top: 0 }));
+      },
+    }, t.label, t.id === 'ai' && noKey ? h('span', { class: 'badge', 'aria-label': 'needs setup' }, '!') : null)));
+
+  return h('div', { class: 'view settings' },
+    topbar('Settings'),
+    h('div', { class: 'segmented-wrap' }, tabs),
+    await content());
+}
+
+const VOICE_LANGS = [['en-US', 'English (US)'], ['en-GB', 'English (UK)'], ['he-IL', 'Hebrew'], ['ru-RU', 'Russian'], ['uk-UA', 'Ukrainian'], ['ar-SA', 'Arabic'], ['de-DE', 'German'], ['fr-FR', 'French'], ['es-ES', 'Spanish']];
+const VOICE_SAMPLES = { he: 'שתי ביצים וטוסט, בערך שלוש מאות וחמישים קלוריות.', ru: 'Два яйца и тост, около трёхсот пятидесяти калорий.', uk: 'Два яйця і тост, близько трьохсот п’ятдесяти калорій.' };
+
+function voiceCard() {
+  const v = state.settings.voice;
+  const sup = voiceSupport();
+  const lang = resolveLang(v.lang);
+  const set = async (patch, rerender = true) => { state.settings.voice = { ...state.settings.voice, ...patch }; await saveSettings(); if (rerender) render(); };
+  const field = (label, control, hint) => h('label', { class: 'field' }, h('span', { class: 'field-label' }, label), control, hint ? h('span', { class: 'muted small' }, hint) : null);
+  const voices = voicesFor(lang);
+  return h('section', { class: 'card' },
+    h('h2', null, 'Voice'),
+    field('Speech recognition', h('select', { onchange: e => set({ engine: e.target.value }) },
+      h('option', { value: 'device', selected: v.engine === 'device' }, `This device (free)${sup.device ? '' : ': not available here'}`),
+      h('option', { value: 'openai', selected: v.engine === 'openai' }, 'OpenAI transcription (uses your OpenAI key)')),
+    v.engine === 'device'
+      ? 'Your phone’s speech service turns audio into text (Apple on iPhone, Google in Chrome). If it doesn’t work in the installed app, switch to OpenAI.'
+      : `Audio is sent to OpenAI. About $0.003 a minute (unverified); shown in Cost.${state.keys.openai ? '' : ' Add an OpenAI key above (choose ChatGPT as provider, paste the key, then switch back if you like).'}`),
+    v.engine === 'openai' ? field('Transcription model', h('input', {
+      value: v.openaiModel, autocapitalize: 'off', spellcheck: 'false', onchange: e => set({ openaiModel: e.target.value.trim() || 'gpt-4o-mini-transcribe' }, false),
+    }), 'e.g. gpt-4o-mini-transcribe or whisper-1') : null,
+    field('Language you speak', h('select', { onchange: e => set({ lang: e.target.value, voiceURI: '' }) },
+      h('option', { value: '', selected: !v.lang }, `Phone language (${navigator.language || 'en-US'})`),
+      VOICE_LANGS.map(([code, name]) => h('option', { value: code, selected: v.lang === code }, name)))),
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: v.speak, onchange: e => set({ speak: e.target.checked }) }), ' Read the AI’s replies aloud in voice mode'),
+    v.speak ? h('div', { class: 'row voice-row' },
+      h('select', { 'aria-label': 'Voice', onchange: e => set({ voiceURI: e.target.value }, false) },
+        h('option', { value: '' }, voices.length ? 'Default voice' : 'Default voice (none listed)'),
+        voices.map(x => h('option', { value: x.voiceURI, selected: x.voiceURI === v.voiceURI }, `${x.name}${x.localService ? '' : ' (online)'}`))),
+      h('select', { 'aria-label': 'Speed', onchange: e => set({ rate: Number(e.target.value) }, false) },
+        [0.8, 0.9, 1, 1.1, 1.25, 1.5].map(r => h('option', { value: r, selected: r === v.rate }, `${r}×`))),
+      h('button', {
+        class: 'btn small', onclick: () => {
+          unlockSpeech();
+          const cur = state.settings.voice;
+          speak(VOICE_SAMPLES[lang.split('-')[0]] || 'Two eggs and toast, about 350 calories.', { lang, voiceURI: cur.voiceURI, rate: cur.rate });
+        },
+      }, 'Test')) : null,
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: v.handsFree, onchange: e => set({ handsFree: e.target.checked }, false) }), ' Hands-free: start listening again after the AI speaks'),
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: v.autoSend, onchange: e => set({ autoSend: e.target.checked }, false) }), ' Dictation button: send as soon as I stop talking (off = put the text in the box to edit)'),
+    h('p', { class: 'muted small' }, 'Voice mode: tap “Voice” on the Log screen. Say what you ate, answer the AI’s questions, then say “log it” to save or “cancel” to start over.'));
+}
+
+// Voices load asynchronously in some browsers; refresh the Settings list when they arrive.
+if ('speechSynthesis' in window) {
+  speechSynthesis.addEventListener?.('voiceschanged', () => { if (state.view === 'settings' && state.settingsTab === 'ai') render(); });
+}
+
+const SETTINGS_TABS = [
+  { id: 'goals', label: 'Goals' },
+  { id: 'ai', label: 'AI' },
+  { id: 'cost', label: 'Cost' },
+  { id: 'data', label: 'Data' },
+];
+
+// First visit: AI if no key is set yet (nothing works without one), otherwise Goals.
+function defaultSettingsTab() {
+  return state.keys[state.settings.provider] || MOCK ? 'goals' : 'ai';
+}
+
+function customNutrientForm() {
+  const label = h('input', { placeholder: 'Name, e.g. Leucine', 'aria-label': 'Custom nutrient name' });
+  const unit = h('input', { placeholder: 'Unit, e.g. g', 'aria-label': 'Unit', class: 'unit-input' });
+  const hint = h('input', { placeholder: 'Note for the AI (optional)', 'aria-label': 'Note for the AI' });
+  return h('div', { class: 'custom-form' },
+    h('div', { class: 'field-label' }, 'Custom nutrient'),
+    h('div', { class: 'row' }, label, unit),
+    hint,
+    h('button', {
+      class: 'btn small', onclick: async () => {
+        const l = label.value.trim(), u = unit.value.trim();
+        if (!l || !u) { toast('Name and unit are required', 'error'); return; }
+        let id = slugify(l);
+        if (id === 'c_' || state.settings.nutrients[id] || CATALOG.some(n => n.id === id)) id = `${id}_${Date.now().toString(36)}`;
+        state.settings.custom.push({ id, label: l, unit: u, hint: hint.value.trim() || undefined });
+        state.settings.nutrients[id] = { tracked: true, goal: null, goalType: 'none' };
+        state.settings.order.push(id);
+        await saveSettings(); toast(`Added ${l}`); render();
+      },
+    }, 'Add custom nutrient'));
+}
+
+const PRICE_SOURCE = { list: 'list price', unverified: 'unverified, check the provider’s pricing page', yours: 'your price' };
+
+function priceEditor(model) {
+  if (!model) return null;
+  const st = state.settings;
+  const p = priceFor(model, st.priceOverrides);
+  const usd = v => `$${Number(v).toFixed(v < 1 ? 2 : 2).replace(/\.00$/, '')}`;
+  const summary = p
+    ? `Price: ${usd(p.in)} in / ${usd(p.out)} out per 1M tokens (${PRICE_SOURCE[p.source]})`
+    : 'Price unknown for this model. Set it to see costs.';
+  const inI = h('input', { type: 'number', inputmode: 'decimal', step: 'any', min: '0', value: p?.in ?? '', 'aria-label': 'Input price per million tokens', class: 'price-input' });
+  const outI = h('input', { type: 'number', inputmode: 'decimal', step: 'any', min: '0', value: p?.out ?? '', 'aria-label': 'Output price per million tokens', class: 'price-input' });
+  return h('details', { class: 'price', open: !p },
+    h('summary', { class: 'small' }, summary),
+    h('div', { class: 'row' },
+      h('label', { class: 'small' }, 'In $ ', inI),
+      h('label', { class: 'small' }, 'Out $ ', outI),
+      h('button', {
+        class: 'btn small', onclick: async () => {
+          const i = Number(inI.value), o = Number(outI.value);
+          if (inI.value === '' || outI.value === '' || !(i >= 0) || !(o >= 0)) { toast('Enter both prices', 'error'); return; }
+          st.priceOverrides = { ...st.priceOverrides, [model]: { in: i, out: o } };
+          await saveSettings(); toast('Price saved'); render();
+        },
+      }, 'Save'),
+      st.priceOverrides[model] ? h('button', {
+        class: 'link small', onclick: async () => {
+          const { [model]: _drop, ...rest } = st.priceOverrides;
+          st.priceOverrides = rest; await saveSettings(); render();
+        },
+      }, 'use default') : null),
+    h('span', { class: 'muted small' }, 'USD per million tokens. Costs everywhere in the app, including past ones, use these prices.'));
+}
+
+function aggUsage(recs) {
+  const a = { requests: 0, input: 0, output: 0, cost: 0, unpriced: 0, seconds: 0 };
+  for (const u of recs) {
+    const c = usageCost(u);
+    a.requests++;
+    a.seconds += u.seconds || 0;
+    a.input += (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
+    a.output += u.output || 0;
+    if (c === null) a.unpriced++; else a.cost += c;
+  }
+  return a;
+}
+
+function costText(a) {
+  if (!a.requests) return '$0';
+  if (a.unpriced === a.requests) return 'price not set';
+  return `${fmtUSD(a.cost)}${a.unpriced ? '*' : ''}`;
+}
+
+async function usageCard() {
+  const all = await db.allUsage();
+  const today = isoDate();
+  const month = today.slice(0, 7);
+  const firstOfMonth = parseDate(`${month}-01`);
+  const lastMonthDay = new Date(firstOfMonth); lastMonthDay.setDate(0);
+  const lastMonth = isoDate(lastMonthDay).slice(0, 7);
+  const daysInMonth = new Date(firstOfMonth.getFullYear(), firstOfMonth.getMonth() + 1, 0).getDate();
+  const dayOfMonth = Number(today.slice(8, 10));
+
+  const monthRecs = all.filter(u => (u.date || '').startsWith(month));
+  const tToday = aggUsage(all.filter(u => u.date === today));
+  const tMonth = aggUsage(monthRecs);
+  const tLast = aggUsage(all.filter(u => (u.date || '').startsWith(lastMonth)));
+  const tAll = aggUsage(all);
+  const projected = tMonth.requests && dayOfMonth >= 3 ? (tMonth.cost / dayOfMonth) * daysInMonth : null;
+
+  // Cost per logged meal: all logging calls this month (abandoned chats included) over AI-logged entries.
+  const monthEntries = await db.entriesBetween(`${month}-01`, `${month}-31`);
+  const aiMeals = monthEntries.filter(e => e.ai?.requests).length;
+  const logCost = aggUsage(monthRecs.filter(u => u.purpose === 'log' || u.purpose === 'voice'));
+  const perMeal = aiMeals ? logCost.cost / aiMeals : null;
+
+  const byModel = new Map();
+  for (const u of monthRecs) {
+    if (!byModel.has(u.model)) byModel.set(u.model, []);
+    byModel.get(u.model).push(u);
+  }
+  const modelRows = [...byModel.entries()].map(([model, recs]) => ({ model, ...aggUsage(recs) })).sort((a, b) => b.cost - a.cost);
+  const monthName = firstOfMonth.toLocaleDateString(undefined, { month: 'long' });
+
+  return h('section', { class: 'card' },
+    h('h2', null, 'AI usage & cost'),
+    h('div', { class: 'stat-row' },
+      h('div', { class: 'stat' }, h('div', { class: 'stat-num' }, costText(tToday)), h('div', { class: 'muted small' }, 'today')),
+      h('div', { class: 'stat' }, h('div', { class: 'stat-num' }, costText(tMonth)), h('div', { class: 'muted small' }, `in ${monthName} · ${tMonth.requests} request${tMonth.requests === 1 ? '' : 's'}`)),
+      projected !== null ? h('div', { class: 'stat' }, h('div', { class: 'stat-num muted' }, `~${fmtUSD(projected)}`), h('div', { class: 'muted small' }, 'month at this pace')) : null),
+    h('p', { class: 'small' },
+      perMeal !== null ? `≈ ${fmtUSD(perMeal)} per logged meal this month (${aiMeals} meal${aiMeals === 1 ? '' : 's'}, abandoned chats included). ` : '',
+      `Last month ${costText(tLast)} · all time ${costText(tAll)}.`),
+    modelRows.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'stable' },
+      h('thead', null, h('tr', null, h('th', null, 'Model'), h('th', null, 'Requests'), h('th', null, 'Tokens in / out'), h('th', null, 'Cost'))),
+      h('tbody', null, modelRows.map(r => h('tr', null,
+        h('td', null, r.model), h('td', null, String(r.requests)),
+        h('td', null, r.seconds && !r.input ? (r.seconds < 60 ? `${Math.round(r.seconds)} s audio` : `${(r.seconds / 60).toFixed(1)} min audio`) : `${fmtTokens(r.input)} / ${fmtTokens(r.output)}`), h('td', null, costText(r))))))) : null,
+    h('p', { class: 'muted small' },
+      'Estimated from the token counts the provider reports with each reply, times the prices above. Failed requests the provider billed are included. ',
+      tAll.unpriced ? '* Some requests used a model with no price set and are not counted. ' : '',
+      'Your provider’s billing page is the final word.'),
+    all.length ? h('div', { class: 'btn-row' }, h('button', {
+      class: 'btn small danger', onclick: async () => {
+        if (!confirm(`Clear the usage history (${all.length} records)? Logged entries keep their own cost notes.`)) return;
+        await db.clearUsage(); toast('Usage history cleared'); render();
+      },
+    }, 'Clear usage history')) : null);
+}
+
+async function testConnection() {
+  const out = document.getElementById('test-result');
+  out.textContent = 'Testing…';
+  try {
+    let cost = 0;
+    const onUsage = async u => { await recordUsage(u, 'test'); cost += usageCost(u) ?? 0; };
+    const res = MOCK ? await mockTurn({ settings: state.settings, conversation: [{ role: 'user', content: 'x' }, { role: 'assistant' }, { role: 'user', content: 'y' }], onUsage })
+      : await runTurn({ settings: state.settings, keys: state.keys, conversation: [{ role: 'user', content: '1 medium apple (180 g)' }], history: [], now: new Date().toString(), onUsage });
+    const kcal = sumNutrient(res.turn.items, 'calories').value;
+    out.textContent = (res.turn.kind === 'proposal' ? `OK (${res.model}): 1 apple ≈ ${fmt(kcal, 'kcal')} kcal` : `OK (${res.model}), replied with a question`) + ` · this test cost ${fmtUSD(cost)}`;
+  } catch (err) {
+    out.textContent = humanError(err);
+  }
+}
+
+// ---------------------------------------------------------------- Export / import
+
+function download(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = h('a', { href: url, download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function exportJSON() {
+  const entries = await db.allEntries();
+  const payload = {
+    format: 'food-log-backup', formatVersion: 1, app: APP_VERSION,
+    exportedAt: localTimestamp(), timeZone: timeZone(),
+    note: 'Nutrient values are per item as eaten; null = unknown (not estimated), never zero. Units per nutrient are listed in nutrients[].',
+    nutrients: allNutrients(state.settings).map(({ id, label, unit, hint }) => ({ id, label, unit, hint })),
+    settings: state.settings,          // API keys are deliberately not included
+    entries: entries.sort((a, b) => (a.loggedAt || '').localeCompare(b.loggedAt || '')),
+    usage: (await db.allUsage()).sort((a, b) => (a.at || '').localeCompare(b.at || '')),
+  };
+  download(`${isoDate()}-food-log-backup.json`, JSON.stringify(payload, null, 1), 'application/json');
+}
+
+async function exportDailyCSV() {
+  const entries = await db.allEntries();
+  if (!entries.length) { toast('Nothing to export'); return; }
+  const dates = entries.map(e => e.date).sort();
+  const all = allNutrients(state.settings);
+  const days = dailyTotals(entries, dates[0], dates[dates.length - 1], all.map(n => n.id)).filter(d => d.logged);
+  const rows = [['date', 'entries', ...all.flatMap(n => [`${n.id}_${n.unit}`, `${n.id}_items_known`])]];
+  for (const d of days) rows.push([d.date, d.entries, ...all.flatMap(n => [d.totals[n.id].value === null ? '' : Math.round(d.totals[n.id].value * 100) / 100, `${d.totals[n.id].known}/${d.totals[n.id].total}`])]);
+  download(`${isoDate()}-food-log-daily.csv`, toCSV(rows), 'text/csv');
+}
+
+async function exportItemsCSV() {
+  const entries = (await db.allEntries()).sort((a, b) => (a.loggedAt || '').localeCompare(b.loggedAt || ''));
+  if (!entries.length) { toast('Nothing to export'); return; }
+  const all = allNutrients(state.settings);
+  const rows = [['entry_id', 'date', 'logged_at', 'time_zone', 'meal', 'entry_text', 'item', 'amount', 'grams', 'confidence', ...all.map(n => `${n.id}_${n.unit}`)]];
+  for (const e of entries) for (const it of e.items) {
+    rows.push([e.id, e.date, e.loggedAt, e.timeZone, e.meal, e.text, it.name, it.amount, it.grams, it.confidence, ...all.map(n => it.nutrients?.[n.id] ?? '')]);
+  }
+  download(`${isoDate()}-food-log-items.csv`, toCSV(rows), 'text/csv');
+}
+
+async function importJSON(file) {
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    if (data.format !== 'food-log-backup' || !Array.isArray(data.entries)) throw new Error('Not a Food Log backup file.');
+    const existing = new Set((await db.allEntries()).map(e => e.id));
+    const fresh = data.entries.filter(e => e && e.id && e.date && Array.isArray(e.items));
+    const added = fresh.filter(e => !existing.has(e.id)).length;
+    if (!confirm(`Import ${fresh.length} entries (${added} new, ${fresh.length - added} will overwrite entries with the same id)?${data.settings ? ' Settings in the file will replace your current settings.' : ''}`)) return;
+    for (const e of fresh) await db.putEntry(e);
+    for (const u of Array.isArray(data.usage) ? data.usage : []) if (u && u.id && u.date) await db.addUsage(u);
+    if (data.settings) { state.settings = normalizeSettings(data.settings); await saveSettings(); }
+    toast(`Imported ${fresh.length} entries`);
+    render();
+  } catch (err) {
+    toast(`Import failed: ${err.message}`, 'error');
+  }
+}
+
+async function deleteAll() {
+  const n = (await db.allEntries()).length;
+  if (!n) { toast('Nothing to delete'); return; }
+  if (!confirm(`Delete all ${n} entries from this device? Export a backup first if you want to keep them.`)) return;
+  if (prompt('Type DELETE to confirm') !== 'DELETE') return;
+  await db.clearEntries();
+  toast('All entries deleted');
+  render();
+}
+
+// ---------------------------------------------------------------- boot
+
+async function init() {
+  state.settings = normalizeSettings(await db.get('settings'));
+  state.keys = (await db.get('keys')) || {};
+  applyHash();
+  document.querySelectorAll('.tabbar button').forEach(b => b.addEventListener('click', () => {
+    if (b.dataset.view === 'add') startAdd(); else go(b.dataset.view);
+  }));
+  // Refresh "Today" when the app comes back to the foreground on a new day.
+  let lastToday = isoDate();
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && isoDate() !== lastToday) {
+      if (state.date === lastToday) state.date = isoDate();
+      lastToday = isoDate();
+      if (state.view === 'diary') render();
+    }
+  });
+  await render();
+  requestPersistence();
+  if ('serviceWorker' in navigator && !MOCK && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+}
+
+init().catch(err => {
+  document.getElementById('main').replaceChildren(h('div', { class: 'error-box' }, `Failed to start: ${err.message}`));
+});
+
+// Exposed for debugging in the console.
+window.foodLog = { state, db, daysBetween };

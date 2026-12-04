@@ -1,0 +1,281 @@
+// AI layer: turns a free-text conversation into either clarifying questions or a
+// proposed list of food items with nutrient estimates.
+//
+// Every turn the model returns ONE JSON object (enforced with a JSON schema where the
+// provider supports it). The schema is built from the user's nutrient list, so custom
+// nutrients flow through automatically.
+//
+// Calls go straight from the browser to the provider with the user's own API key;
+// there is no server in between.
+
+import { allNutrients } from './nutrients.js';
+
+export const PROVIDERS = {
+  anthropic: { label: 'Claude (Anthropic)', models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'] },
+  openai: { label: 'ChatGPT (OpenAI)', models: ['gpt-5', 'gpt-5-mini'] },
+  compatible: { label: 'OpenAI-compatible (OpenRouter, local, …)', models: [] },
+};
+
+// Models that accept server-side refusal fallbacks ("fallbacks": "default").
+const FALLBACK_MODELS = new Set(['claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-fable-5-2']);
+
+export function buildSchema(nutrients) {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['kind', 'message', 'speech', 'questions', 'meal', 'items', 'assumptions'],
+    properties: {
+      kind: { type: 'string', enum: ['question', 'proposal'] },
+      message: { type: 'string' },
+      speech: { type: 'string' },
+      questions: {
+        type: 'array',
+        items: {
+          type: 'object', additionalProperties: false, required: ['question', 'options'],
+          properties: { question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } } },
+        },
+      },
+      meal: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+      items: {
+        type: 'array',
+        items: {
+          type: 'object', additionalProperties: false,
+          required: ['name', 'amount', 'grams', 'confidence', 'nutrients'],
+          properties: {
+            name: { type: 'string' },
+            amount: { type: 'string' },
+            grams: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+            confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+            // A list rather than an object of nullable numbers: strict schema modes cap the
+            // number of union-typed fields, and absence is a clean way to say "unknown".
+            nutrients: {
+              type: 'array',
+              items: {
+                type: 'object', additionalProperties: false, required: ['id', 'value'],
+                properties: { id: { type: 'string', enum: nutrients.map(n => n.id) }, value: { type: 'number' } },
+              },
+            },
+          },
+        },
+      },
+      assumptions: { type: 'array', items: { type: 'string' } },
+    },
+  };
+}
+
+export function systemPrompt({ settings, nutrients, history, now }) {
+  const nutrientLines = nutrients.map(n => `- ${n.id}: ${n.label}, ${n.unit}${n.hint ? ` (${n.hint})` : ''}`).join('\n');
+  const historyBlock = history?.length
+    ? `\n\n## Foods this user logged recently\nReuse these values when the user refers to the same food ("my usual shake", a brand they logged before), scaled to the amount. Format: name | amount | kcal, protein g, carbs g, fat g.\n${history.join('\n')}`
+    : '';
+  const ctx = settings.userContext?.trim() ? `\n\n## About the user (written by them)\n${settings.userContext.trim()}` : '';
+  return `You are the nutrition-estimation engine inside a personal food diary app. The user types, in free text, what they ate or drank and how much. You turn that into a list of food items with nutrient estimates, which the user reviews and accepts before anything is logged.
+
+Every reply is exactly one JSON object with these fields: kind, message, speech, questions, meal, items, assumptions.
+
+## When to ask and when to propose
+- kind "question": only when an unknown would change the meal's calories by more than about 15%, or when you cannot tell what a main item even is. Ask at most 3 short questions. Give each 2-5 likely answers as options the user can tap; they can also type their own. Leave items empty.
+- Minor uncertainties (a splash of milk, which brand of cucumber) are not worth a question: assume something sensible and list it in assumptions.
+- After two rounds of questions, stop asking and propose with your assumptions stated.
+- kind "proposal": the full list of items, with questions empty.
+- If the user corrects or adds something after a proposal, reply with a complete revised proposal (every item, not only the changed one).
+- If the message is not about food or drink, reply with kind "question" asking what they consumed.
+
+## How to fill a proposal
+- One item per distinct food or drink. Split composite dishes into parts only when that makes the estimate better (e.g. cooking oil, sauce, dressing).
+- name: short and specific, including brand when known. amount: the portion in plain words, as the user would say it ("2 large eggs", "1 cup cooked rice"). grams: your estimate of the edible weight in grams (ml for drinks), or null.
+- nutrients: a list of {id, value} pairs, one per nutrient listed below, with the amount for the whole portion as eaten (not per 100 g) in exactly the listed unit.
+- Include every nutrient you can reasonably estimate. Leave a nutrient out only when you genuinely cannot estimate it: absence means "unknown". Never write 0 to mean unknown; 0 means the food really contains none (e.g. cholesterol in olive oil, alcohol in water).
+- Base values on standard composition data (USDA FoodData Central, national food tables) or the product label when a brand is named and you know it. Account for cooking method and added fat.
+- Check consistency: calories should roughly equal 4 × protein + 4 × (carbs − fiber) + 9 × fat + 7 × alcohol + 2 × fiber.
+- confidence: high for packaged foods with known labels and weighed portions, medium for typical home portions, low for guesses (restaurant food, vague amounts).
+- assumptions: short phrases stating what you assumed (portion size, cooking oil, brand). Empty when nothing was assumed.
+- meal: one of ${JSON.stringify(settings.meals)}, from the user's words or the time of day; null when unclear.
+- message: one or two short sentences to the user, in the same language they write in. Food names may be in any language; keep the user's language for names.
+- speech: the same reply as it should sound when read aloud by a voice assistant, in the user's language, plain words only (no tables, symbols or abbreviations: say "grams", "calories"). For questions: ask them naturally and mention the options. For a proposal: name each item with its calories, give the total calories and protein, then ask whether to log it or what to change. Keep it under about 40 words.
+
+## Nutrients to estimate (ids and units)
+${nutrientLines}
+
+Current local date and time for the user: ${now}.${ctx}${historyBlock}`;
+}
+
+// ---- Provider calls ----------------------------------------------------------
+
+class AIError extends Error {}
+
+async function readError(res) {
+  let detail = '';
+  try {
+    const body = await res.json();
+    detail = body?.error?.message || body?.message || JSON.stringify(body).slice(0, 300);
+  } catch { detail = res.statusText; }
+  return new AIError(`${res.status}: ${detail}`);
+}
+
+// Extract a JSON object even if a model wraps it in prose or code fences.
+export function parseJSONLoose(text) {
+  try { return JSON.parse(text); } catch { /* fall through */ }
+  const start = text.indexOf('{'), end = text.lastIndexOf('}');
+  if (start >= 0 && end > start) return JSON.parse(text.slice(start, end + 1));
+  throw new AIError('The model did not return JSON.');
+}
+
+// Token usage in one shape for every provider. `input` excludes cached input tokens.
+// Output counts include hidden reasoning tokens, which are billed as output.
+export function normalizeUsage(provider, u) {
+  if (!u) return null;
+  if (provider === 'anthropic') {
+    return { input: u.input_tokens || 0, output: u.output_tokens || 0, cacheRead: u.cache_read_input_tokens || 0, cacheWrite: u.cache_creation_input_tokens || 0 };
+  }
+  const cached = u.prompt_tokens_details?.cached_tokens || 0;
+  return { input: Math.max((u.prompt_tokens || 0) - cached, 0), output: u.completion_tokens || 0, cacheRead: cached, cacheWrite: 0 };
+}
+
+async function callAnthropic({ key, model, effort, system, schema, conversation, onUsage }) {
+  // Assistant turns are passed back exactly as the API returned them (including any
+  // thinking blocks), which is what the API expects for multi-turn conversations.
+  const messages = conversation.map(t => t.role === 'user'
+    ? { role: 'user', content: t.content }
+    : { role: 'assistant', content: t.provider === 'anthropic' && Array.isArray(t.raw) ? t.raw : t.content });
+  const body = {
+    model,
+    max_tokens: 16000,
+    system,
+    messages,
+    output_config: { effort, format: { type: 'json_schema', schema } },
+  };
+  const headers = {
+    'content-type': 'application/json',
+    'x-api-key': key,
+    'anthropic-version': '2023-06-01',
+    'anthropic-dangerous-direct-browser-access': 'true',
+  };
+  if (FALLBACK_MODELS.has(model)) {
+    headers['anthropic-beta'] = 'server-side-fallback-2026-07-01';
+    body.fallbacks = 'default';
+  }
+  const res = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers, body: JSON.stringify(body) });
+  if (!res.ok) throw await readError(res);
+  const msg = await res.json();
+  await onUsage?.(normalizeUsage('anthropic', msg.usage), msg.model || model);
+  if (msg.stop_reason === 'refusal') throw new AIError(`The model declined this request${msg.stop_details?.explanation ? `: ${msg.stop_details.explanation}` : '.'}`);
+  if (msg.stop_reason === 'max_tokens') throw new AIError('The answer was cut off (max_tokens). Try describing fewer foods at once.');
+  const text = msg.content.filter(b => b.type === 'text').map(b => b.text).join('');
+  return { parsed: parseJSONLoose(text), raw: msg.content, text, model: msg.model, usage: msg.usage };
+}
+
+async function callOpenAI({ key, baseUrl, model, system, schema, conversation, onUsage, strict = true }) {
+  const messages = [{ role: 'system', content: system }, ...conversation.map(t => ({ role: t.role, content: t.content }))];
+  const body = { model, messages };
+  if (strict) body.response_format = { type: 'json_schema', json_schema: { name: 'food_log_turn', strict: true, schema } };
+  else messages[0].content += `\n\nReply with only the JSON object, no prose, matching this JSON schema:\n${JSON.stringify(schema)}`;
+  const res = await fetch(`${baseUrl.replace(/\/$/, '')}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    // Some OpenAI-compatible endpoints don't support json_schema; retry once with prompt-only JSON.
+    if (strict && res.status === 400 && baseUrl !== 'https://api.openai.com/v1') {
+      return callOpenAI({ key, baseUrl, model, system, schema, conversation, onUsage, strict: false });
+    }
+    throw await readError(res);
+  }
+  const data = await res.json();
+  await onUsage?.(normalizeUsage('openai', data.usage), data.model || model);
+  const choice = data.choices?.[0];
+  if (choice?.message?.refusal) throw new AIError(`The model declined: ${choice.message.refusal}`);
+  if (choice?.finish_reason === 'length') throw new AIError('The answer was cut off. Try describing fewer foods at once.');
+  const text = choice?.message?.content || '';
+  return { parsed: parseJSONLoose(text), raw: text, text, model: data.model, usage: data.usage };
+}
+
+// Normalize whatever came back into the shape the UI expects.
+export function normalizeTurn(parsed, nutrients) {
+  const ids = nutrients.map(n => n.id);
+  const items = Array.isArray(parsed.items) ? parsed.items : [];
+  return {
+    kind: parsed.kind === 'proposal' && items.length ? 'proposal' : 'question',
+    message: String(parsed.message || ''),
+    speech: String(parsed.speech || ''),
+    questions: (Array.isArray(parsed.questions) ? parsed.questions : []).map(q => ({
+      question: String(q.question || ''),
+      options: Array.isArray(q.options) ? q.options.map(String) : [],
+    })).filter(q => q.question),
+    meal: parsed.meal || null,
+    assumptions: (Array.isArray(parsed.assumptions) ? parsed.assumptions : []).map(String),
+    items: items.map(it => {
+      // Accept both the list form [{id, value}] and a plain object {id: value}.
+      const src = Array.isArray(it.nutrients)
+        ? Object.fromEntries(it.nutrients.map(p => [p.id, p.value]))
+        : (it.nutrients || {});
+      const nutrientsOut = {};
+      for (const id of ids) {
+        const v = src[id];
+        nutrientsOut[id] = typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+      }
+      return {
+        name: String(it.name || 'Item'),
+        amount: String(it.amount || ''),
+        grams: typeof it.grams === 'number' ? it.grams : null,
+        confidence: ['high', 'medium', 'low'].includes(it.confidence) ? it.confidence : 'medium',
+        nutrients: nutrientsOut,
+      };
+    }),
+  };
+}
+
+// conversation: [{role:'user'|'assistant', content:string, raw?, provider?}]
+// onUsage({provider, model, input, output, cacheRead, cacheWrite}) is called once per billed
+// response, before the reply is validated, so failed-but-billed calls are still counted.
+export async function runTurn({ settings, keys, conversation, history, now, onUsage }) {
+  const nutrients = allNutrients(settings);
+  const schema = buildSchema(nutrients);
+  const system = systemPrompt({ settings, nutrients, history, now });
+  const provider = settings.provider;
+  const model = settings.models[provider];
+  const key = keys[provider];
+  if (!key) throw new AIError(`No API key set for ${PROVIDERS[provider].label}. Add one in Settings.`);
+  if (!model) throw new AIError('No model set. Choose one in Settings.');
+  const report = async (usage, usedModel) => { if (usage) await onUsage?.({ provider, model: usedModel, ...usage }); };
+  let result;
+  if (provider === 'anthropic') {
+    result = await callAnthropic({ key, model, effort: settings.effort, system, schema, conversation, onUsage: report });
+  } else {
+    const baseUrl = provider === 'openai' ? 'https://api.openai.com/v1' : settings.compatibleBaseUrl;
+    result = await callOpenAI({ key, baseUrl, model, system, schema, conversation, onUsage: report });
+  }
+  return { turn: normalizeTurn(result.parsed, nutrients), raw: result.raw, text: result.text, provider, model: result.model || model, usage: result.usage };
+}
+
+// Mock provider for testing the UI without an API key (open the app with ?mock).
+export async function mockTurn({ settings, conversation, onUsage }) {
+  const nutrients = allNutrients(settings);
+  const first = conversation.filter(t => t.role === 'user').length === 1;
+  await onUsage?.({ provider: 'mock', model: settings.models[settings.provider] || 'claude-sonnet-5-5', input: first ? 2600 : 3400, output: first ? 400 : 2300, cacheRead: 0, cacheWrite: 0 });
+  const userTurns = conversation.filter(t => t.role === 'user');
+  const z = () => Object.fromEntries(nutrients.map(n => [n.id, null]));
+  if (userTurns.length === 1) {
+    return {
+      turn: normalizeTurn({
+        kind: 'question', message: 'Quick check before I estimate:', speech: 'How big was the bowl of rice? Small, medium or large?', meal: null, items: [], assumptions: [],
+        questions: [{ question: 'How big was the bowl of rice?', options: ['Small (~150 g)', 'Medium (~250 g)', 'Large (~350 g)'] }],
+      }, nutrients),
+      raw: '{}', text: '{}', provider: 'mock', model: 'mock',
+    };
+  }
+  const rice = { ...z(), calories: 325, protein: 6.8, carbs: 70, fat: 0.7, fiber: 1, sugar: 0.1, sodium: 3, sat_fat: 0.2 };
+  const eggs = { ...z(), calories: 156, protein: 12.6, carbs: 1.1, fat: 10.6, fiber: 0, sugar: 1.1, sodium: 140, sat_fat: 3.3, cholesterol: 372 };
+  return {
+    turn: normalizeTurn({
+      kind: 'proposal', message: 'Here is my estimate.', speech: 'White rice, 325 calories, and two fried eggs, 156 calories. That is 481 calories and 19 grams of protein. Should I log it, or change something?', meal: 'Lunch', questions: [],
+      assumptions: ['White rice, cooked', 'Eggs fried in ~0 oil (non-stick)'],
+      items: [
+        { name: 'White rice, cooked', amount: '1 medium bowl', grams: 250, confidence: 'medium', nutrients: rice },
+        { name: 'Eggs, fried', amount: '2 large', grams: 100, confidence: 'high', nutrients: eggs },
+      ],
+    }, nutrients),
+    raw: '{}', text: '{}', provider: 'mock', model: 'mock',
+  };
+}
