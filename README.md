@@ -15,7 +15,7 @@ No build step, no dependencies, no server code: plain HTML/CSS/ES modules.
 
 What leaves the phone on each AI request: your typed text, the "About you" context from Settings, and (if enabled) names and macros of foods logged in the last 60 days. Nothing else goes anywhere.
 
-The browser can evict storage for sites that aren't installed. **Install the app to the home screen** (the app asks for persistent storage) **and export a backup now and then** (Settings → Export backup). Backups belong in `data/raw/food-log/<date>-food-log-backup.json`.
+The browser can evict storage for sites that aren't installed. **Install the app to the home screen** (the app asks for persistent storage) **and export a backup now and then** (Settings → Export backup). Keep backups outside this repo: they contain your diary, and the `.gitignore` excludes them.
 
 ## Features
 
@@ -40,7 +40,6 @@ The browser can evict storage for sites that aren't installed. **Install the app
 ## Run locally
 
 ```sh
-cd apps/food-log
 python3 -m http.server 8765
 # open http://localhost:8765/        (real AI; add a key in Settings)
 # open http://localhost:8765/?mock   (canned AI answers, for UI testing)
@@ -48,9 +47,21 @@ python3 -m http.server 8765
 
 Service workers and installation need HTTPS (or localhost), so a phone needs the app hosted somewhere with HTTPS.
 
-## Updating an installed copy
+## Deploying
 
-The service worker fetches from the network first, so an installed app picks up new code the next time it's opened online. When shell files change, bump `CACHE` in `sw.js` and `APP_VERSION` in `js/app.js`.
+GitHub Pages serves the `main` branch of this repo at https://eduardgrinberg.github.io/food-log/, so **pushing to `main` is deploying**. It goes live within a minute or two.
+
+Before pushing a change to any shell file:
+1. Bump `APP_VERSION` in `js/app.js`.
+2. Bump `CACHE` in `sw.js`, and add any new file to its `SHELL` list.
+
+The service worker fetches from the network first, so installed copies pick up the new version the next time they're opened online.
+
+The `pre-push` hook (`.githooks/`, enabled with `git config core.hooksPath .githooks`) runs `scripts/check-private.sh`. It blocks a push if any tracked file contains something shaped like an API key, or matches a pattern in the local, gitignored `.private-patterns`.
+
+## Testing
+
+`?mock` replaces the AI with canned answers, so the whole UI can be exercised without a key or cost. There's no test suite yet; changes so far were verified by driving headless Chrome over the DevTools protocol.
 
 ## Files
 

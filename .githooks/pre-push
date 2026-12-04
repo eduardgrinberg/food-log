@@ -1,0 +1,3 @@
+#!/bin/sh
+# Block pushes that would publish secrets or personal strings (see scripts/check-private.sh).
+exec "$(git rev-parse --show-toplevel)/scripts/check-private.sh"

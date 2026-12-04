@@ -1,0 +1,26 @@
+# CLAUDE.md
+
+Food Log: a phone-installable PWA for AI-estimated calorie and nutrient logging. Read `README.md` first for the architecture and data semantics.
+
+## Ground rules
+
+- **This repo is public** and is served as-is by GitHub Pages from `main`. Pushing to `main` deploys.
+- **No personal data in the code, ever.** Diary, settings, API keys, and the user's context live only in the browser's IndexedDB. The pre-push hook (`scripts/check-private.sh`) enforces this. Never bypass it with `--no-verify`, and never commit `.private-patterns` or app exports.
+- **No build step, no dependencies.** Plain ES modules. Keep it that way unless there's a strong reason.
+- **`null` means unknown, never zero.** This applies to nutrients, sums, and the AI schema. Averages count logged days only.
+- **Bump `APP_VERSION` (`js/app.js`) and `CACHE` (`sw.js`) with every shell change.** Add new files to `SHELL` in `sw.js`, or the offline cache won't include them.
+- Changing the AI reply schema (`buildSchema` in `js/ai.js`) changes what every provider must return. Update `normalizeTurn` and `mockTurn` together with it.
+
+## GitHub account
+
+The repo belongs to the personal account `eduardgrinberg`. This machine's default `gh` account is a different (work) one, and it must stay the default. This clone is set up so the work account never touches the repo:
+- repo-local `user.name` / `user.email`: the account's GitHub noreply address
+- a repo-local credential helper: `gh auth token --user eduardgrinberg`
+
+Plain `git push` therefore uses the right account. For `gh` commands here, prefix them with `GH_TOKEN="$(gh auth token --user eduardgrinberg)"`.
+
+## Testing
+
+- `python3 -m http.server 8765`, then open `http://localhost:8765/?mock`. The mock AI returns a question, then a proposal, and reports fake token usage.
+- Real-provider calls have not been exercised by automated tests. The in-app **Test connection** button is the live check.
+- Voice: headless tests fake `SpeechRecognition` and `speechSynthesis`, and feed a synthetic oscillator stream to the real `MediaRecorder` for the OpenAI transcription path.

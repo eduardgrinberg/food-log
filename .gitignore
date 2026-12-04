@@ -1,0 +1,7 @@
+# Personal strings the pre-push check guards against; never published.
+.private-patterns
+# Exports from the app hold personal data; they belong in the private health repo.
+*-food-log-backup.json
+*-food-log-daily.csv
+*-food-log-items.csv
+.DS_Store
