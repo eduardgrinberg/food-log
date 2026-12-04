@@ -7,6 +7,7 @@ Food Log: a phone-installable PWA for AI-estimated calorie and nutrient logging.
 - **This repo is public** and is served as-is by GitHub Pages from `main`. Pushing to `main` deploys.
 - **No personal data in the code, ever.** Diary, settings, API keys, and the user's context live only in the browser's IndexedDB. The pre-push hook (`scripts/check-private.sh`) enforces this. Never bypass it with `--no-verify`, and never commit `.private-patterns` or app exports.
 - **No build step, no dependencies.** Plain ES modules. Keep it that way unless there's a strong reason.
+- **The one vendored file set is `vendor/zxing-wasm/`** (the iPhone barcode decoder). Keep it pinned: unmodified upstream files with their sha256 in its README. Its WebAssembly needs `'wasm-unsafe-eval'` in the CSP in `index.html`; do not remove it.
 - **`null` means unknown, never zero.** This applies to nutrients, sums, and the AI schema. Averages count logged days only.
 - **Bump `APP_VERSION` (`js/app.js`) and `CACHE` (`sw.js`) with every shell change.** Add new files to `SHELL` in `sw.js`, or the offline cache won't include them.
 - Changing the AI reply schema (`buildSchema` in `js/ai.js`) changes what every provider must return. Update `normalizeTurn` and `mockTurn` together with it.
@@ -23,4 +24,5 @@ Plain `git push` therefore uses the right account. For `gh` commands here, prefi
 
 - `python3 -m http.server 8765`, then open `http://localhost:8765/?mock`. The mock AI returns a question, then a proposal, and reports fake token usage.
 - Real-provider calls have not been exercised by automated tests. The in-app **Test connection** button is the live check.
+- Barcodes: headless tests feed a canvas with a drawn EAN-13 to `getUserMedia`, stub `fetch` for Open Food Facts, and set the label photo with `DOM.setFileInputFiles`. Run once with `BarcodeDetector` deleted, to exercise the zxing (iPhone) path.
 - Voice: headless tests fake `SpeechRecognition` and `speechSynthesis`, and feed a synthetic oscillator stream to the real `MediaRecorder` for the OpenAI transcription path.

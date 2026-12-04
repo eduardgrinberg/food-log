@@ -9,11 +9,12 @@ No build step, no dependencies, no server code: plain HTML/CSS/ES modules.
 | What | Where |
 |---|---|
 | App code | static files in this folder, served over HTTPS |
-| Diary entries, settings | IndexedDB **on the phone** (`food-log` database) |
+| Diary entries, settings, scanned products | IndexedDB **on the phone** (`food-log` database) |
 | API keys | IndexedDB on the phone; never exported, sent only to the chosen provider |
 | AI calls | browser → `api.anthropic.com` / `api.openai.com` / your compatible URL, directly |
+| Barcode lookups | browser → `world.openfoodfacts.org`, the barcode number only |
 
-What leaves the phone on each AI request: your typed text, the "About you" context from Settings, and (if enabled) names and macros of foods logged in the last 60 days. Nothing else goes anywhere.
+What leaves the phone on each AI request: your typed text, the "About you" context from Settings, and (if enabled) everything logged on the entry's day plus names and macros of foods logged in the last 60 days. A label photo goes to the same AI provider. A barcode lookup sends only the number to Open Food Facts. Nothing else goes anywhere.
 
 The browser can evict storage for sites that aren't installed. **Install the app to the home screen** (the app asks for persistent storage) **and export a backup now and then** (Settings → Export backup). Keep backups outside this repo: they contain your diary, and the `.gitignore` excludes them.
 
@@ -24,6 +25,12 @@ The browser can evict storage for sites that aren't installed. **Install the app
   - In voice mode the AI's questions and its estimate are read aloud (the model returns a short `speech` summary in your language), and the app listens for your answer.
   - Say "log it" to save, "cancel" to start over, or anything else to correct. Commands are understood in English, Hebrew, and Russian.
   - Speech-to-text runs either on the device's built-in recognition (free; on iPhone the audio goes to Apple's speech service) or through OpenAI transcription (uses your OpenAI key; audio goes to OpenAI; billed per minute and shown in Cost). Text-to-speech uses the phone's built-in voices.
+- **Barcode scanning**: the barcode button next to the mic opens the camera, or you can type the number.
+  - Lookup order: your saved products (instant, works offline), then [Open Food Facts](https://world.openfoodfacts.org). If the product is missing or has no nutrition values, photograph the nutrition table and the AI transcribes the per-100 g values from it. Barcodes starting with 2 are store-internal (weighed or in-store packs) and skip the database.
+  - You enter the amount eaten (chips for one serving, 100 g, the whole pack, half a pack), and the item joins the current proposal tagged `label` or `Open Food Facts`. You can keep chatting to add more; the AI is told to keep label values unchanged, and the app restores them if it doesn't.
+  - Each product is saved with its per-100 g values and your last amount. Manage them in Settings → Data → Saved products.
+  - Scanning uses the browser's `BarcodeDetector` where it exists (Chrome on Android). Safari on iPhone has none, so the bundled [zxing-wasm](vendor/zxing-wasm/README.md) decoder (~1 MB, loaded on first scan) does it there.
+  - Label values are carbohydrates *as printed*: many non-US labels exclude fiber from carbohydrates, while the AI estimates include it. The label reader notes which it saw.
 - **Diary**: daily totals against goals, entries grouped by meal, with edit, log again and delete. The date picker allows back-logging.
 - **Trends**: 7/30/90 days, this or last month, or a custom range. Shows a daily bar chart for any tracked nutrient with the goal line, average per logged day, days on goal, calories by meal, and top food sources.
 - **AI cost counter** (Settings): estimated spend today, this month (with a projection at the current pace), last month, and all time. Shows the average cost per logged meal and a per-model token breakdown. The cost of each reply also appears in the chat, and each saved entry records what it cost. Costs are the token counts the provider reports multiplied by the prices in `js/pricing.js`; Claude prices are list prices, OpenAI prices are unverified. You can override any model's price in Settings, which re-prices past usage too.
@@ -66,9 +73,12 @@ The `pre-push` hook (`.githooks/`, enabled with `git config core.hooksPath .gith
 ## Files
 
 - `js/ai.js`: prompt, JSON schema (built from the nutrient list), and provider calls. Anthropic requests use structured outputs (`output_config.format`) plus server-side refusal fallbacks on models that support them. OpenAI requests use `response_format: json_schema` (strict).
+- `js/products.js`: Open Food Facts lookup and unit conversion (its `_100g` values are grams; this app uses mg/µg per nutrient), product → item scaling, and restoring label values after an AI revision.
+- `js/scan.js`: camera, native `BarcodeDetector` or zxing-wasm decoding, and photo downscaling for label reads.
+- `vendor/zxing-wasm/`: the pinned decoder, with hashes and update steps.
 - `js/voice.js`: speech recognition (device or OpenAI, with silence detection), speech output, and the accept/cancel voice-command matcher.
 - `js/pricing.js`: per-model prices (USD per 1M tokens) and cost math. Update it when providers change prices.
 - `js/nutrients.js`: nutrient catalog, default goals, and sum/scale/goal-status helpers.
 - `js/stats.js`: dates, daily totals, range summaries, and CSV.
-- `js/db.js`: IndexedDB wrapper. The `usage` store holds one record per billed AI response, with token counts only and no prompt text.
+- `js/db.js`: IndexedDB wrapper. The `usage` store holds one record per billed AI response, with token counts only and no prompt text. The `products` store holds scanned products by barcode.
 - `js/app.js`: UI (Diary, Log, Trends, Settings).

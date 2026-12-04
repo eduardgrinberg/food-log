@@ -82,6 +82,7 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 - After two rounds of questions, stop asking and propose with your assumptions stated.
 - kind "proposal": the full list of items, with questions empty.
 - If the user corrects or adds something after a proposal, reply with a complete revised proposal (every item, not only the changed one).
+- Items the user shows you with a "source" field ("label" or "openfoodfacts") come from the product's own nutrition label. Copy them into every proposal with the same name and values; change only the amount (scaling every value) if the user says they ate a different amount.
 - If the message is not about food or drink, reply with kind "question" asking what they consumed.
 
 ## How to fill a proposal
@@ -168,10 +169,10 @@ async function callAnthropic({ key, model, effort, system, schema, conversation,
   return { parsed: parseJSONLoose(text), raw: msg.content, text, model: msg.model, usage: msg.usage };
 }
 
-async function callOpenAI({ key, baseUrl, model, system, schema, conversation, onUsage, strict = true }) {
+async function callOpenAI({ key, baseUrl, model, system, schema, conversation, onUsage, strict = true, schemaName = 'food_log_turn' }) {
   const messages = [{ role: 'system', content: system }, ...conversation.map(t => ({ role: t.role, content: t.content }))];
   const body = { model, messages };
-  if (strict) body.response_format = { type: 'json_schema', json_schema: { name: 'food_log_turn', strict: true, schema } };
+  if (strict) body.response_format = { type: 'json_schema', json_schema: { name: schemaName, strict: true, schema } };
   else messages[0].content += `\n\nReply with only the JSON object, no prose, matching this JSON schema:\n${JSON.stringify(schema)}`;
   const res = await fetch(`${baseUrl.replace(/\/$/, '')}/chat/completions`, {
     method: 'POST',
@@ -181,7 +182,7 @@ async function callOpenAI({ key, baseUrl, model, system, schema, conversation, o
   if (!res.ok) {
     // Some OpenAI-compatible endpoints don't support json_schema; retry once with prompt-only JSON.
     if (strict && res.status === 400 && baseUrl !== 'https://api.openai.com/v1') {
-      return callOpenAI({ key, baseUrl, model, system, schema, conversation, onUsage, strict: false });
+      return callOpenAI({ key, baseUrl, model, system, schema, conversation, onUsage, strict: false, schemaName });
     }
     throw await readError(res);
   }
@@ -280,5 +281,108 @@ export async function mockTurn({ settings, conversation, onUsage }) {
       ],
     }, nutrients),
     raw: '{}', text: '{}', provider: 'mock', model: 'mock',
+  };
+}
+
+// ---- Nutrition label photos ---------------------------------------------------
+
+export function buildLabelSchema(nutrients) {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['found', 'name', 'brand', 'basis', 'serving_size', 'package_size', 'nutrients', 'notes'],
+    properties: {
+      found: { type: 'boolean' },
+      name: { type: 'string' },
+      brand: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+      basis: { type: 'string', enum: ['100g', '100ml'] },
+      serving_size: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+      package_size: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+      nutrients: {
+        type: 'array',
+        items: {
+          type: 'object', additionalProperties: false, required: ['id', 'value'],
+          properties: { id: { type: 'string', enum: nutrients.map(n => n.id) }, value: { type: 'number' } },
+        },
+      },
+      notes: { type: 'string' },
+    },
+  };
+}
+
+export function labelPrompt({ nutrients, hint }) {
+  const nutrientLines = nutrients.map(n => `- ${n.id}: ${n.label}, ${n.unit}${n.hint ? ` (${n.hint})` : ''}`).join('\n');
+  return `You read nutrition facts labels from photos for a personal food diary. The labels may be in any language (often Hebrew or English).
+
+Reply with one JSON object:
+- found: false if the photo does not show a readable nutrition table; then explain why in notes and leave nutrients empty.
+- name, brand: the product name and brand if visible anywhere in the photo${hint ? ` (the barcode database calls it "${hint}"; use that unless the photo clearly shows otherwise)` : ''}; name may be "" if not visible. Keep the label's language.
+- basis: "100ml" for drinks labelled per 100 ml, otherwise "100g".
+- nutrients: the values PER 100 g (or per 100 ml), one {id, value} per nutrient that is printed on the label, in exactly the units listed below. Transcribe; do not estimate. Leave out anything the label does not state.
+  - If the label only gives values per serving, convert to per 100 using the printed serving size.
+  - Energy: use the kcal figure. If only kJ is printed, divide by 4.184.
+  - Sodium in mg. If only salt is printed, sodium mg = salt g x 400.
+  - Carbohydrates: the carbohydrate line as printed. In notes, say whether this label's carbohydrate figure appears to exclude fiber (common outside the US).
+- serving_size: grams (or ml) of one serving if printed, else null. package_size: net weight or volume of the package in grams or ml if visible, else null.
+- notes: one short sentence on anything uncertain (blurry digits, cut-off rows). Empty if none.
+
+Nutrients (ids and units):
+${nutrientLines}`;
+}
+
+// image: { base64, mediaType }. Returns a product-shaped object (per100 + metadata).
+export async function readLabel({ settings, keys, image, hint, onUsage }) {
+  const nutrients = allNutrients(settings);
+  const schema = buildLabelSchema(nutrients);
+  const system = labelPrompt({ nutrients, hint });
+  const provider = settings.provider;
+  const model = settings.models[provider];
+  const key = keys[provider];
+  if (!key) throw new AIError(`No API key set for ${PROVIDERS[provider].label}. Add one in Settings.`);
+  if (!model) throw new AIError('No model set. Choose one in Settings.');
+  const report = async (usage, usedModel) => { if (usage) await onUsage?.({ provider, model: usedModel, ...usage }); };
+  const ask = 'Read the nutrition label in this photo.';
+  let result;
+  if (provider === 'anthropic') {
+    const content = [{ type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.base64 } }, { type: 'text', text: ask }];
+    result = await callAnthropic({ key, model, effort: settings.effort, system, schema, conversation: [{ role: 'user', content }], onUsage: report });
+  } else {
+    const baseUrl = provider === 'openai' ? 'https://api.openai.com/v1' : settings.compatibleBaseUrl;
+    const content = [{ type: 'image_url', image_url: { url: `data:${image.mediaType};base64,${image.base64}`, detail: 'high' } }, { type: 'text', text: ask }];
+    result = await callOpenAI({ key, baseUrl, model, system, schema, conversation: [{ role: 'user', content }], onUsage: report, schemaName: 'nutrition_label' });
+  }
+  return { ...normalizeLabel(result.parsed, nutrients), model: result.model || model, provider };
+}
+
+export function normalizeLabel(parsed, nutrients) {
+  const src = Array.isArray(parsed.nutrients) ? Object.fromEntries(parsed.nutrients.map(p => [p.id, p.value])) : (parsed.nutrients || {});
+  const per100 = {};
+  for (const n of nutrients) {
+    const v = src[n.id];
+    per100[n.id] = typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+  }
+  const pos = v => (typeof v === 'number' && v > 0 ? v : null);
+  return {
+    found: !!parsed.found,
+    name: String(parsed.name || '').trim(),
+    brand: parsed.brand ? String(parsed.brand).trim() : null,
+    unit: parsed.basis === '100ml' ? 'ml' : 'g',
+    servingSize: pos(parsed.serving_size),
+    packageSize: pos(parsed.package_size),
+    per100,
+    notes: String(parsed.notes || ''),
+  };
+}
+
+export async function mockReadLabel({ settings, onUsage }) {
+  const nutrients = allNutrients(settings);
+  await onUsage?.({ provider: 'mock', model: settings.models[settings.provider] || 'claude-sonnet-5-5', input: 1900, output: 300, cacheRead: 0, cacheWrite: 0 });
+  return {
+    ...normalizeLabel({
+      found: true, name: 'Plain yogurt 3%', brand: 'Mock Dairy', basis: '100g', serving_size: 150, package_size: 200,
+      nutrients: [{ id: 'calories', value: 61 }, { id: 'protein', value: 3.5 }, { id: 'carbs', value: 4.7 }, { id: 'fat', value: 3 }, { id: 'sugar', value: 4.7 }, { id: 'sat_fat', value: 1.9 }, { id: 'sodium', value: 50 }, { id: 'calcium', value: 120 }],
+      notes: 'Mock label: carbohydrate figure appears to exclude fiber.',
+    }, nutrients),
+    model: 'mock', provider: 'mock',
   };
 }

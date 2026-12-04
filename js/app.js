@@ -3,7 +3,9 @@ import {
   CATALOG, normalizeSettings, allNutrients, trackedNutrients, sumNutrient, sumAll, scaleItem,
   fmt, goalStatus, slugify, MACRO_IDS,
 } from './nutrients.js';
-import { runTurn, mockTurn, PROVIDERS } from './ai.js';
+import { runTurn, mockTurn, readLabel, mockReadLabel, PROVIDERS } from './ai.js';
+import { lookupOpenFoodFacts, hasNutrition, itemFromProduct, reattachScanned, validBarcode } from './products.js';
+import { startScanner, cameraSupported, photoForAI } from './scan.js';
 import { priceFor, costOf, fmtUSD, fmtTokens } from './pricing.js';
 import {
   voiceSupport, createRecognizer, resolveLang, speak, cancelSpeech, unlockSpeech, langForText, voicesFor, voiceCommand,
@@ -13,7 +15,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -87,7 +89,7 @@ function s(tag, attrs, ...kids) {
 
 // action: optional {label, fn}, shown as a button (e.g. Undo); such toasts stay up longer.
 function toast(msg, kind = '', action = null) {
-  document.querySelectorAll('.toast.has-action').forEach(el => el.remove());
+  document.querySelectorAll('.toast').forEach(el => el.remove()); // newest message wins; never stack
   let gone = false;
   const dismiss = () => { if (gone) return; gone = true; t.classList.remove('show'); setTimeout(() => t.remove(), 300); };
   const t = h('div', { class: `toast ${kind} ${action ? 'has-action' : ''}`, role: 'status' }, h('span', null, msg),
@@ -158,7 +160,7 @@ function applyHash() {
   state.view = VIEWS[v] ? v : 'diary';
   if (v === 'settings' && sub) state.settingsTab = sub;
 }
-window.addEventListener('popstate', () => { applyHash(); if (state.view !== 'add' && state.voice.on) stopVoice(); render(); });
+window.addEventListener('popstate', () => { closeScanner(); applyHash(); if (state.view !== 'add' && state.voice.on) stopVoice(); render(); });
 
 let renderSeq = 0;
 async function render() {
@@ -369,6 +371,7 @@ async function renderAdd() {
     thread.append(h('div', { class: 'hint' },
       h('p', null, 'Describe what you ate or drank, in your own words. Amounts help, but rough is fine.'),
       h('p', { class: 'muted small' }, 'e.g. “2 eggs fried in a tsp of olive oil, a slice of sourdough with 20 g butter, black coffee”'),
+      h('p', { class: 'muted small' }, 'For a packaged food, tap ', barcodeIcon(), ' to scan its barcode.'),
       MOCK ? h('p', { class: 'warn-text small' }, 'Mock mode: answers are canned, no AI is called.') : null));
     if (recent.length) {
       thread.append(h('div', { class: 'recent' },
@@ -411,13 +414,14 @@ async function renderAdd() {
   if (c.proposal) thread.append(proposalCard(c));
 
   const ta = h('textarea', {
-    id: 'composer', rows: 1, placeholder: c.proposal ? 'Correct or add something…' : 'What did you eat?',
+    id: 'composer', rows: 1, placeholder: c.proposal ? 'Add or correct…' : 'What did you eat?',
     value: c.draft, disabled: c.pending,
     oninput: e => { c.draft = e.target.value; autoGrow(e.target); },
     onkeydown: e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); } },
   });
   const dictating = !vs.on && vs.phase === 'listening';
   const composer = h('div', { class: 'composer' }, ta,
+    h('button', { class: 'mic scan-btn', 'aria-label': 'Scan a barcode', disabled: c.pending, onclick: openScanner }, barcodeIcon()),
     !vs.on ? h('button', {
       class: `mic ${dictating ? 'live' : ''}`, 'aria-label': dictating ? 'Stop dictation' : 'Dictate', disabled: c.pending,
       onclick: () => listen({ dictation: true }),
@@ -496,8 +500,12 @@ async function send(textArg) {
   let content = text;
   const wasDirty = !!c.proposal?.dirty;
   if (c.proposal && (c.proposal.dirty || !c.turns.length)) {
-    const current = finalItems(c.proposal).map(it => ({ name: it.name, amount: it.amount, grams: it.grams, nutrients: compactNutrients(it.nutrients) }));
-    const why = !c.turns.length ? 'Here is an entry I logged before' : 'I edited your last proposal by hand; this is the current version';
+    const items = finalItems(c.proposal);
+    const current = items.map(it => ({ name: it.name, amount: it.amount, grams: it.grams, nutrients: compactNutrients(it.nutrients), ...(it.source ? { source: it.source } : {}) }));
+    const scanned = items.some(it => it.source);
+    const why = !c.turns.length
+      ? (scanned ? 'Here is the entry so far' : 'Here is an entry I logged before')
+      : (scanned ? 'This is the current version of the entry (I edited it or added scanned products)' : 'I edited your last proposal by hand; this is the current version');
     content = `${why}:\n${JSON.stringify(current)}\n\n${text}`;
     c.proposal.dirty = false;
   }
@@ -517,19 +525,16 @@ async function send(textArg) {
     const conversation = c.turns.map(t => ({ role: t.role, content: t.content, raw: t.raw, provider: t.provider }));
     let turnCost = 0, turnUnpriced = false;
     const onUsage = async u => {
-      await recordUsage(u, 'log');
-      const cost = usageCost(u);
-      const cu = c.usage;
-      cu.requests++; cu.input += u.input + (u.cacheRead || 0) + (u.cacheWrite || 0); cu.output += u.output;
-      if (cost === null) { cu.unpriced++; turnUnpriced = true; } else { cu.cost += cost; turnCost += cost; }
-      if (!cu.models.includes(u.model)) cu.models.push(u.model);
+      const cost = await addChatUsage(c, u, 'log');
+      if (cost === null) turnUnpriced = true; else turnCost += cost;
     };
     const res = MOCK
       ? await new Promise(r => setTimeout(() => r(mockTurn({ settings: state.settings, conversation, onUsage })), 700))
       : await runTurn({ settings: state.settings, keys: state.keys, conversation, history, dayLog, logDate, now, onUsage });
     c.turns.push({ role: 'assistant', content: res.text, raw: res.raw, provider: res.provider, model: res.model, turn: res.turn, cost: turnUnpriced ? null : turnCost });
     if (res.turn.kind === 'proposal') {
-      c.proposal = proposalFrom(res.turn.items, res.turn.meal || c.proposal?.meal, res.turn.assumptions);
+      const prevItems = c.proposal ? finalItems(c.proposal) : [];
+      c.proposal = proposalFrom(reattachScanned(res.turn.items, prevItems), res.turn.meal || c.proposal?.meal, res.turn.assumptions);
       c.source = { provider: res.provider, model: res.model };
     }
   } catch (err) {
@@ -550,6 +555,227 @@ async function send(textArg) {
 }
 
 // ---------------------------------------------------------------- Voice
+
+// ---------------------------------------------------------------- barcode scanning
+//
+// A bottom sheet outside #main, so app re-renders do not tear down the camera.
+// Flow: camera (or typed number) -> saved product -> Open Food Facts -> label photo read
+// by the AI -> amount -> item added to the current proposal.
+
+const scan = { el: null, stop: null, session: 0 };
+
+function barcodeIcon() {
+  return s('svg', { viewBox: '0 0 24 24', class: 'mic-icon', 'aria-hidden': 'true' },
+    s('path', { d: 'M3 7V4h3 M18 4h3v3 M21 17v3h-3 M6 20H3v-3 M7 8v8 M10 8v8 M13 8v8 M17 8v8' }));
+}
+
+function showScan(...content) {
+  if (!scan.el) {
+    scan.el = h('div', { class: 'scan-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Scan a barcode', onclick: e => { if (e.target === scan.el) closeScanner(); } });
+    document.body.append(scan.el);
+    document.addEventListener('keydown', scanKeys);
+  }
+  scan.el.replaceChildren(h('div', { class: 'scan-panel' }, content));
+}
+
+function scanKeys(e) { if (e.key === 'Escape') closeScanner(); }
+
+function closeScanner() {
+  scan.session++;
+  scan.stop?.(); scan.stop = null;
+  if (scan.el) { scan.el.remove(); scan.el = null; document.removeEventListener('keydown', scanKeys); }
+}
+
+function scanHead(title) {
+  return h('div', { class: 'scan-head' }, h('h2', null, title), h('button', { class: 'btn small', onclick: closeScanner }, 'Cancel'));
+}
+
+function scanBusy(text) {
+  return [scanHead('Scan a barcode'), h('div', { class: 'scan-busy muted' }, h('span', { class: 'dots' }, h('i'), h('i'), h('i')), ` ${text}`)];
+}
+
+async function openScanner() {
+  if (state.voice.on) stopVoice();
+  scan.stop?.(); scan.stop = null;
+  const my = ++scan.session;
+  const video = h('video', { class: 'scan-video', playsinline: true, muted: true, autoplay: true });
+  const status = h('p', { class: 'muted small center' }, 'Starting the camera…');
+  showScan(scanHead('Scan a barcode'), h('div', { class: 'scan-view' }, video, h('div', { class: 'scan-guide' })), status, manualEntry());
+  if (!cameraSupported()) { status.textContent = 'This browser cannot open the camera. Type the barcode number instead.'; return; }
+  try {
+    const sc = await startScanner(video, code => { if (my === scan.session) lookupCode(code); });
+    if (my !== scan.session) { sc.stop(); return; }
+    scan.stop = sc.stop;
+    status.textContent = 'Point the camera at the barcode.';
+  } catch (err) {
+    if (my !== scan.session) return;
+    status.textContent = err.name === 'NotAllowedError'
+      ? 'Camera access was denied. Allow it for this app in your browser settings, or type the number.'
+      : `The camera is not available (${err.message}). Type the number instead.`;
+  }
+}
+
+function manualEntry() {
+  const inp = h('input', { type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: 'or type the barcode number', 'aria-label': 'Barcode number' });
+  const submit = () => {
+    const code = inp.value.replace(/\D/g, '');
+    if (!validBarcode(code)) { toast('That is not a valid barcode number', 'error'); return; }
+    lookupCode(code);
+  };
+  inp.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+  return h('div', { class: 'scan-manual' }, inp, h('button', { class: 'btn small', onclick: submit }, 'Look up'));
+}
+
+async function lookupCode(code) {
+  scan.stop?.(); scan.stop = null;
+  const my = ++scan.session;
+  navigator.vibrate?.(40);
+  showScan(scanBusy(`Looking up ${code}…`));
+  const saved = await db.getProduct(code);
+  if (my !== scan.session) return;
+  if (saved) { showProduct(saved); return; }
+  // GS1 prefix 2: a store's own code (weighed deli items, in-store packs). The same number
+  // means different things in different stores, so a database match would be a coincidence.
+  if (/^2/.test(code) && code.length >= 12) { showNotFound(code, null, null, true); return; }
+  let found = null, error = null;
+  try { found = await lookupOpenFoodFacts(code); } catch (err) { error = err.message; }
+  if (my !== scan.session) return;
+  if (found && hasNutrition(found.per100)) showProduct(found);
+  else showNotFound(code, found, error);
+}
+
+function showNotFound(code, partial, error, storeCode = false) {
+  const name = partial?.name || '';
+  const why = storeCode
+    ? 'This is a store’s own barcode (weighed or in-store packed food), so no product database can identify it.'
+    : error
+    ? `Could not reach Open Food Facts (${error}).`
+    : partial ? 'Open Food Facts knows this product but has no nutrition values for it.' : `Barcode ${code} is not in Open Food Facts.`;
+  showScan(scanHead(name || 'Not found'),
+    h('p', null, why),
+    h('p', { class: 'muted small' }, 'Take a photo of the nutrition table on the pack and the AI will read the values from it.'),
+    h('div', { class: 'btn-col' },
+      labelButton(code, partial, 'btn primary', 'Photograph the nutrition label'),
+      h('button', { class: 'btn', onclick: () => describeInstead(name || `the product with barcode ${code}`) }, 'Describe it to the AI instead'),
+      h('button', { class: 'btn ghost', onclick: openScanner }, 'Scan again')));
+}
+
+function describeInstead(name) {
+  closeScanner();
+  const c = state.chat || (state.chat = newChat());
+  c.draft = `${c.draft ? `${c.draft.trim()} ` : ''}${name}: `;
+  if (state.view !== 'add') go('add'); else render();
+  setTimeout(() => { const ta = document.getElementById('composer'); if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } }, 50);
+}
+
+// A button that opens the camera app (or photo picker) for a label photo. The file input
+// must be clicked inside the tap handler, or iOS ignores it.
+function labelButton(code, base, cls, text) {
+  const input = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true, onchange: e => { const f = e.target.files[0]; if (f) readLabelPhoto(code, base, f); } });
+  return h('span', { class: 'label-btn' }, h('button', { class: cls, onclick: () => input.click() }, text), input);
+}
+
+async function readLabelPhoto(code, base, file) {
+  if (!MOCK && !state.keys[state.settings.provider]) { toast('Add an AI key in Settings to read labels', 'error'); return; }
+  const my = ++scan.session;
+  showScan(scanBusy('Reading the label…'));
+  const c = state.chat || (state.chat = newChat());
+  try {
+    const image = await photoForAI(file);
+    const onUsage = u => addChatUsage(c, u, 'label');
+    const label = MOCK
+      ? await mockReadLabel({ settings: state.settings, onUsage })
+      : await readLabel({ settings: state.settings, keys: state.keys, image, hint: base?.name || '', onUsage });
+    if (my !== scan.session) return;
+    if (!label.found || !hasNutrition(label.per100)) {
+      showScan(scanHead('Could not read the label'),
+        h('p', null, label.notes || 'No nutrition table was found in the photo.'),
+        h('div', { class: 'btn-col' }, labelButton(code, base, 'btn primary', 'Try another photo'), h('button', { class: 'btn ghost', onclick: closeScanner }, 'Close')));
+      return;
+    }
+    showProduct({
+      code,
+      name: label.name || base?.name || '',
+      brand: label.brand || base?.brand || null,
+      unit: label.unit,
+      packageSize: label.packageSize ?? base?.packageSize ?? null,
+      servingSize: label.servingSize ?? base?.servingSize ?? null,
+      servingLabel: null,
+      per100: label.per100,
+      source: 'label',
+      notes: label.notes,
+      readBy: label.model,
+    });
+  } catch (err) {
+    if (my !== scan.session) return;
+    showScan(scanHead('Could not read the label'), h('div', { class: 'error-box' }, humanError(err)),
+      h('div', { class: 'btn-col' }, labelButton(code, base, 'btn primary', 'Try again'), h('button', { class: 'btn ghost', onclick: closeScanner }, 'Close')));
+  }
+}
+
+function showProduct(product) {
+  const all = allNutrients(state.settings);
+  const u = product.unit;
+  const shown = all.filter(n => typeof product.per100[n.id] === 'number').sort((a, b) => (b.tracked - a.tracked));
+  const nameInput = h('input', { type: 'text', value: product.name, placeholder: 'Product name', 'aria-label': 'Product name' });
+  const startAmount = product.lastAmount || product.servingSize || 100;
+  const amountInput = h('input', { type: 'number', inputmode: 'decimal', step: 'any', min: '0', value: String(Math.round(startAmount * 10) / 10), 'aria-label': `Amount in ${u}` });
+  const preview = h('div', { class: 'muted small' });
+  const update = () => {
+    const a = Number(amountInput.value);
+    const f = a > 0 ? a / 100 : 0;
+    preview.textContent = a > 0
+      ? ['calories', 'protein', 'carbs', 'fat'].map(id => { const n = all.find(x => x.id === id); const v = product.per100[id]; return n && typeof v === 'number' ? `${fmt(v * f, n.unit)} ${n.unit === 'kcal' ? 'kcal' : `${n.unit} ${n.label.toLowerCase()}`}` : null; }).filter(Boolean).join(' · ')
+      : 'Enter an amount';
+  };
+  amountInput.addEventListener('input', update);
+  update();
+  const chip = (label, value) => h('button', { class: 'chip', onclick: () => { amountInput.value = String(Math.round(value * 10) / 10); update(); } }, label);
+  const chips = [
+    product.servingSize ? chip(`1 serving · ${Math.round(product.servingSize)} ${u}`, product.servingSize) : null,
+    chip(`100 ${u}`, 100),
+    product.packageSize ? chip(`whole pack · ${Math.round(product.packageSize)} ${u}`, product.packageSize) : null,
+    product.packageSize ? chip(`half pack`, product.packageSize / 2) : null,
+  ];
+  const srcText = product.updatedAt ? `Saved product${product.source === 'label' ? ' (from a label photo)' : ' (from Open Food Facts)'}`
+    : product.source === 'label' ? 'Read from your label photo. Check the numbers against the pack.'
+      : 'From Open Food Facts, a crowd-sourced database. Check the numbers against the pack.';
+
+  const add = async () => {
+    const amount = Number(amountInput.value);
+    if (!(amount > 0)) { toast('Enter the amount you ate', 'error'); amountInput.focus(); return; }
+    const now = new Date().toISOString();
+    const rec = { ...product, name: nameInput.value.trim() || product.name, lastAmount: amount, createdAt: product.createdAt || now, updatedAt: now };
+    try { await db.putProduct(rec); } catch { /* saving is a convenience; still log the item */ }
+    closeScanner();
+    addScannedItem(itemFromProduct(rec, amount));
+  };
+
+  showScan(scanHead('Scanned product'),
+    h('label', { class: 'field' }, h('span', { class: 'small muted' }, `Name · barcode ${product.code}`), nameInput),
+    product.brand ? h('div', { class: 'small' }, product.brand) : null,
+    h('div', null,
+      h('div', { class: 'small muted' }, `Per 100 ${u}`),
+      h('div', { class: 'per100' }, shown.map(n => h('div', null, h('b', null, fmt(product.per100[n.id], n.unit)), h('span', { class: 'muted small' }, ` ${n.unit} ${n.label.toLowerCase()}`))))),
+    h('p', { class: 'muted small' }, srcText, product.notes ? ` ${product.notes}` : ''),
+    h('div', null,
+      h('div', { class: 'amount-row' }, h('label', { class: 'small' }, 'Amount eaten '), amountInput, h('span', null, u)),
+      h('div', { class: 'chips' }, chips),
+      preview),
+    h('div', { class: 'btn-col' },
+      h('button', { class: 'btn primary', onclick: add }, 'Add to entry'),
+      product.source === 'label' ? null : labelButton(product.code, product, 'btn ghost', 'Values look wrong? Read the label photo instead')));
+  setTimeout(() => amountInput.focus({ preventScroll: true }), 50);
+}
+
+function addScannedItem(item) {
+  const c = state.chat || (state.chat = newChat());
+  if (c.proposal) c.proposal.items.push({ base: item, factor: 1 });
+  else c.proposal = proposalFrom([item], null, []);
+  c.proposal.dirty = true;
+  if (state.view !== 'add') go('add'); else render();
+  toast(`Added ${item.name}`);
+}
 
 function micIcon() {
   return s('svg', { viewBox: '0 0 24 24', class: 'mic-icon', 'aria-hidden': 'true' },
@@ -749,6 +975,17 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden' && state.voice.on) { stopVoice(); if (state.view === 'add') render(); }
 });
 
+// Record a billed response and add it to the chat's running total. Returns its cost (null if unpriced).
+async function addChatUsage(c, u, purpose) {
+  await recordUsage(u, purpose);
+  const cost = usageCost(u);
+  const cu = c.usage;
+  cu.requests++; cu.input += u.input + (u.cacheRead || 0) + (u.cacheWrite || 0); cu.output += u.output;
+  if (cost === null) cu.unpriced++; else cu.cost += cost;
+  if (!cu.models.includes(u.model)) cu.models.push(u.model);
+  return cost;
+}
+
 function compactNutrients(n) {
   return Object.fromEntries(Object.entries(n || {}).filter(([, v]) => v !== null).map(([k, v]) => [k, Math.round(v * 100) / 100]));
 }
@@ -804,17 +1041,19 @@ function proposalCard(c) {
           const v = row.base.nutrients[n.id];
           rowCells[i][n.id].value = v === null || v === undefined ? '' : String(Math.round(v * f * 100) / 100);
         }
-        grams.textContent = row.base.grams ? `${Math.round(row.base.grams * f)} g` : '';
+        grams.textContent = row.base.grams ? `${Math.round(row.base.grams * f)} ${gUnit}` : '';
         refreshTotals();
       },
     });
-    const grams = h('span', null, row.base.grams ? `${Math.round(row.base.grams * row.factor)} g` : '');
+    const gUnit = row.base.source && /ml$/.test(row.base.amount) ? 'ml' : 'g';
+    const grams = h('span', null, row.base.grams ? `${Math.round(row.base.grams * row.factor)} ${gUnit}` : '');
     return h('tr', null,
       h('td', { class: 'sticky' },
         h('textarea', { class: 'name-input', rows: 2, value: row.base.name, 'aria-label': 'Item name', oninput: e => { row.base.name = e.target.value.replace(/\n/g, ' '); p.dirty = true; } }),
         h('div', { class: 'muted small item-meta' },
-          h('div', null, row.base.amount, grams.textContent ? ' · ' : '', grams),
-          row.base.confidence && row.base.confidence !== 'high' ? h('div', { class: `conf ${row.base.confidence}` }, `${row.base.confidence} confidence`) : null),
+          h('div', null, row.base.source ? null : [row.base.amount, grams.textContent ? ' · ' : ''], grams),
+          row.base.source ? h('div', null, h('span', { class: 'src-tag' }, row.base.source === 'label' ? 'label' : 'Open Food Facts'))
+            : row.base.confidence && row.base.confidence !== 'high' ? h('div', { class: `conf ${row.base.confidence}` }, `${row.base.confidence} confidence`) : null),
         h('div', { class: 'item-tools' },
           h('label', { class: 'small muted' }, '× ', factorInput),
           h('button', { class: 'link danger small', onclick: () => { p.items.splice(i, 1); p.dirty = true; render(); } }, 'remove'))),
@@ -839,7 +1078,11 @@ function proposalCard(c) {
     p.assumptions?.length ? h('details', { class: 'assumptions-box' },
       h('summary', null, `Assumptions (${p.assumptions.length})`),
       h('ul', null, p.assumptions.map(a => h('li', null, a)))) : null,
-    h('p', { class: 'muted small' }, 'Values are AI estimates. Tap any number to correct it; “+” on a total means some items had no value for that nutrient.'),
+    h('p', { class: 'muted small' }, p.items.every(r => r.base.source)
+      ? 'Values come from the product labels. Tap any number to correct it; “+” on a total means some items had no value for that nutrient.'
+      : p.items.some(r => r.base.source)
+        ? 'Tagged items come from product labels; the rest are AI estimates. Tap any number to correct it; “+” on a total means some items had no value for that nutrient.'
+        : 'Values are AI estimates. Tap any number to correct it; “+” on a total means some items had no value for that nutrient.'),
     c.usage.requests ? h('p', { class: 'muted small' }, `AI cost of this entry so far: ${chatCostText(c.usage)} (${c.usage.requests} request${c.usage.requests === 1 ? '' : 's'})`) : null,
     h('div', { class: 'proposal-actions' },
       h('label', null, 'Meal ', mealSelect),
@@ -1153,7 +1396,7 @@ async function renderSettings() {
   const fileInput = h('input', { type: 'file', accept: 'application/json,.json', hidden: true, onchange: e => importJSON(e.target.files[0]) });
   return h('section', { class: 'card' },
     h('h2', null, 'Your data'),
-    h('p', { class: 'muted small' }, `${count} entries stored on this device. ${persisted ? 'Storage is persistent.' : 'Storage may be cleared by the browser if space runs low; install the app to the home screen and export backups.'}`),
+    h('p', { class: 'muted small' }, `${count} ${count === 1 ? 'entry' : 'entries'} stored on this device. ${persisted ? 'Storage is persistent.' : 'Storage may be cleared by the browser if space runs low; install the app to the home screen and export backups.'}`),
     h('div', { class: 'btn-row' },
       h('button', { class: 'btn small', onclick: exportJSON }, 'Export backup (JSON)'),
       h('button', { class: 'btn small', onclick: exportDailyCSV }, 'Daily totals (CSV)'),
@@ -1169,7 +1412,7 @@ async function renderSettings() {
     goals: () => [nutrientsCard(), mealsCard()],
     ai: () => [aiCard(), voiceCard(), aboutCard()],
     cost: async () => [await usageCard()],
-    data: async () => [await dataCard(), h('p', { class: 'muted small center' }, `Food Log ${APP_VERSION}${MOCK ? ' · mock mode' : ''}`)],
+    data: async () => [await dataCard(), await productsCard(), h('p', { class: 'muted small center' }, `Food Log ${APP_VERSION}${MOCK ? ' · mock mode' : ''}`)],
   }[tab];
 
   const noKey = !state.keys[provider] && !MOCK;
@@ -1345,7 +1588,7 @@ async function usageCard() {
   // Cost per logged meal: all logging calls this month (abandoned chats included) over AI-logged entries.
   const monthEntries = await db.entriesBetween(`${month}-01`, `${month}-31`);
   const aiMeals = monthEntries.filter(e => e.ai?.requests).length;
-  const logCost = aggUsage(monthRecs.filter(u => u.purpose === 'log' || u.purpose === 'voice'));
+  const logCost = aggUsage(monthRecs.filter(u => u.purpose === 'log' || u.purpose === 'voice' || u.purpose === 'label'));
   const perMeal = aiMeals ? logCost.cost / aiMeals : null;
 
   const byModel = new Map();
@@ -1406,6 +1649,25 @@ function download(name, text, type) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+async function productsCard() {
+  const list = (await db.allProducts()).sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  return h('section', { class: 'card' },
+    h('h2', null, 'Saved products'),
+    h('p', { class: 'muted small' }, list.length
+      ? `${list.length} scanned product${list.length === 1 ? '' : 's'}, with values per 100 g or ml. Scanning one again uses these values, even offline.`
+      : 'Products you scan are saved here, so scanning them again is instant and works offline.'),
+    list.length ? h('div', { class: 'product-list' }, list.map(pr => h('div', { class: 'product-row' },
+      h('div', { class: 'product-main' },
+        h('div', null, pr.name || `Product ${pr.code}`),
+        h('div', { class: 'muted small' }, `${pr.code} · ${pr.source === 'label' ? 'label photo' : 'Open Food Facts'} · ${fmt(pr.per100?.calories, 'kcal')} kcal per 100 ${pr.unit}`)),
+      h('button', {
+        class: 'link danger small', onclick: async () => {
+          if (!confirm(`Forget ${pr.name || pr.code}? Entries already logged keep their values.`)) return;
+          await db.deleteProduct(pr.code); toast('Product removed'); render();
+        },
+      }, 'remove')))) : null);
+}
+
 async function exportJSON() {
   const entries = await db.allEntries();
   const payload = {
@@ -1416,6 +1678,7 @@ async function exportJSON() {
     settings: state.settings,          // API keys are deliberately not included
     entries: entries.sort((a, b) => (a.loggedAt || '').localeCompare(b.loggedAt || '')),
     usage: (await db.allUsage()).sort((a, b) => (a.at || '').localeCompare(b.at || '')),
+    products: (await db.allProducts()).sort((a, b) => a.code.localeCompare(b.code)),
   };
   download(`${isoDate()}-food-log-backup.json`, JSON.stringify(payload, null, 1), 'application/json');
 }
@@ -1435,9 +1698,9 @@ async function exportItemsCSV() {
   const entries = (await db.allEntries()).sort((a, b) => (a.loggedAt || '').localeCompare(b.loggedAt || ''));
   if (!entries.length) { toast('Nothing to export'); return; }
   const all = allNutrients(state.settings);
-  const rows = [['entry_id', 'date', 'logged_at', 'time_zone', 'meal', 'entry_text', 'item', 'amount', 'grams', 'confidence', ...all.map(n => `${n.id}_${n.unit}`)]];
+  const rows = [['entry_id', 'date', 'logged_at', 'time_zone', 'meal', 'entry_text', 'item', 'amount', 'grams', 'confidence', 'source', 'barcode', ...all.map(n => `${n.id}_${n.unit}`)]];
   for (const e of entries) for (const it of e.items) {
-    rows.push([e.id, e.date, e.loggedAt, e.timeZone, e.meal, e.text, it.name, it.amount, it.grams, it.confidence, ...all.map(n => it.nutrients?.[n.id] ?? '')]);
+    rows.push([e.id, e.date, e.loggedAt, e.timeZone, e.meal, e.text, it.name, it.amount, it.grams, it.confidence, it.source || 'ai', it.barcode || '', ...all.map(n => it.nutrients?.[n.id] ?? '')]);
   }
   download(`${isoDate()}-food-log-items.csv`, toCSV(rows), 'text/csv');
 }
@@ -1453,6 +1716,7 @@ async function importJSON(file) {
     if (!confirm(`Import ${fresh.length} entries (${added} new, ${fresh.length - added} will overwrite entries with the same id)?${data.settings ? ' Settings in the file will replace your current settings.' : ''}`)) return;
     for (const e of fresh) await db.putEntry(e);
     for (const u of Array.isArray(data.usage) ? data.usage : []) if (u && u.id && u.date) await db.addUsage(u);
+    for (const pr of Array.isArray(data.products) ? data.products : []) if (pr && pr.code && pr.per100) await db.putProduct(pr);
     if (data.settings) { state.settings = normalizeSettings(data.settings); await saveSettings(); }
     toast(`Imported ${fresh.length} entries`);
     render();

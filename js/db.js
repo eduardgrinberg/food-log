@@ -1,10 +1,11 @@
-// Tiny IndexedDB wrapper. Three stores:
-//   entries: one logged meal/snack each, indexed by local date (YYYY-MM-DD)
-//   kv:      settings and API keys
-//   usage:   one record per billed AI response (token counts), indexed by local date
+// Tiny IndexedDB wrapper. Four stores:
+//   entries:  one logged meal/snack each, indexed by local date (YYYY-MM-DD)
+//   kv:       settings and API keys
+//   usage:    one record per billed AI response (token counts), indexed by local date
+//   products: scanned packaged foods, keyed by barcode, with nutrients per 100 g / 100 ml
 
 const DB_NAME = 'food-log';
-const VERSION = 2;
+const VERSION = 3;
 let dbPromise;
 
 function open() {
@@ -22,6 +23,7 @@ function open() {
           const u = db.createObjectStore('usage', { keyPath: 'id' });
           u.createIndex('date', 'date');
         }
+        if (!db.objectStoreNames.contains('products')) db.createObjectStore('products', { keyPath: 'code' });
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -52,6 +54,11 @@ export const db = {
   addUsage: u => run('usage', 'readwrite', s => s.put(u)),
   allUsage: () => run('usage', 'readonly', s => s.getAll()),
   clearUsage: () => run('usage', 'readwrite', s => s.clear()),
+  getProduct: code => run('products', 'readonly', s => s.get(code)),
+  putProduct: p => run('products', 'readwrite', s => s.put(p)),
+  deleteProduct: code => run('products', 'readwrite', s => s.delete(code)),
+  allProducts: () => run('products', 'readonly', s => s.getAll()),
+  clearProducts: () => run('products', 'readwrite', s => s.clear()),
   get: key => run('kv', 'readonly', s => s.get(key)),
   set: (key, value) => run('kv', 'readwrite', s => s.put(value, key)),
 };
