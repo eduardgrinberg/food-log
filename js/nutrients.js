@@ -87,6 +87,7 @@ export function defaultSettings() {
     meals: ['Breakfast', 'Lunch', 'Dinner', 'Snack'],
     userContext: '',
     sendHistory: true,
+    shareLabels: true,     // offer label-photo reads to other users (shared products)
     priceOverrides: {},              // model id -> {in, out} USD per 1M tokens
     voice: {
       engine: 'device',              // device | openai

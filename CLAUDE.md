@@ -10,6 +10,13 @@ Food Log: a phone-installable PWA for AI-estimated calorie and nutrient logging.
 - **The one vendored file set is `vendor/zxing-wasm/`** (the iPhone barcode decoder). Keep it pinned: unmodified upstream files with their sha256 in its README. Its WebAssembly needs `'wasm-unsafe-eval'` in the CSP in `index.html`; do not remove it.
 - **`null` means unknown, never zero.** This applies to nutrients, sums, and the AI schema. Averages count logged days only.
 - **Bump `APP_VERSION` (`js/app.js`) and `CACHE` (`sw.js`) with every shell change.** Add new files to `SHELL` in `sw.js`, or the offline cache won't include them.
+- **Central database rules** (`supabase/`, `js/cloud.js`):
+  - Change the schema only by adding a new migration file; never edit an applied one. Every table needs row-level security, with a policy limiting it to `auth.uid()`.
+  - Only the publishable key goes in `js/config.js`. The secret or service-role key must never appear in this repo.
+  - A device belongs to one account at a time. Do not relax the check in `adoptSession` that requires removing another account's data first, because a shared phone would otherwise merge one person's diary into another's account.
+  - API keys are never synced.
+  - When syncing, the newest `updated_at` wins, both in `push_records` and in `apply` in `cloud.js`. Keep the two in step.
+  - Tests run against `supabase start` (Docker), reading sign-in codes from Mailpit.
 - Changing the AI reply schema (`buildSchema` in `js/ai.js`) changes what every provider must return. Update `normalizeTurn` and `mockTurn` together with it.
 
 ## GitHub account

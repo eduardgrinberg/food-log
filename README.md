@@ -13,8 +13,10 @@ No build step, no dependencies, no server code: plain HTML/CSS/ES modules.
 | API keys | IndexedDB on the phone; never exported, sent only to the chosen provider |
 | AI calls | browser → `api.anthropic.com` / `api.openai.com` / your compatible URL, directly |
 | Barcode lookups | browser → `world.openfoodfacts.org`, the barcode number only |
+| Synced copy (if signed in) | the central database (Supabase Postgres): diary, saved products, usage records, settings. Each account can read only its own rows |
+| Shared products | the central database: nutrition values read from label photos, readable by everyone |
 
-What leaves the phone on each AI request: your typed text, the "About you" context from Settings, and (if enabled) everything logged on the entry's day plus names and macros of foods logged in the last 60 days. A label photo goes to the same AI provider. A barcode lookup sends only the number to Open Food Facts. Nothing else goes anywhere.
+What leaves the phone on each AI request: your typed text, the "About you" context from Settings, and (if enabled) everything logged on the entry's day plus names and macros of foods logged in the last 60 days. A label photo goes to the same AI provider. A barcode lookup sends only the number to Open Food Facts. If you sign in, your diary, saved products, usage records and settings are also kept in the central database. API keys never leave the device. Nothing else goes anywhere.
 
 The browser can evict storage for sites that aren't installed. **Install the app to the home screen** (the app asks for persistent storage) **and export a backup now and then** (Settings → Export backup). Keep backups outside this repo: they contain your diary, and the `.gitignore` excludes them.
 
@@ -31,6 +33,13 @@ The browser can evict storage for sites that aren't installed. **Install the app
   - Each product is saved with its per-100 g values and your last amount. Manage them in Settings → Data → Saved products.
   - Scanning uses the browser's `BarcodeDetector` where it exists (Chrome on Android). Safari on iPhone has none, so the bundled [zxing-wasm](vendor/zxing-wasm/README.md) decoder (~1 MB, loaded on first scan) does it there.
   - Label values are carbohydrates *as printed*: many non-US labels exclude fiber from carbohydrates, while the AI estimates include it. The label reader notes which it saw.
+- **Accounts and sync** (Settings → Data, once the central database is configured):
+  - Sign in with your email and a 6-digit code. It's a code rather than a link because on iPhone a link opens in Safari, whose storage is separate from the installed app.
+  - On first sign-in, everything already on the device is uploaded. Each device keeps a full local copy and works offline; changes queue and upload when back online.
+  - Sync runs on open, when the app returns to the foreground, and a few seconds after each change. For each entry, product or setting, the most recent change wins.
+  - A device belongs to one account at a time. Before someone else signs in on it, the previous account's data has to be removed from the device, and the app asks first.
+  - API keys are never uploaded, and voice settings stay per device. Sign-out can keep or remove the data on the device. **Delete account** removes everything on the server.
+  - Label photos that users read are shared as product values, without the user or the amounts, so the next person to scan the product skips the photo. This can be turned off.
 - **Diary**: daily totals against goals, entries grouped by meal, with edit, log again and delete. The date picker allows back-logging.
 - **Trends**: 7/30/90 days, this or last month, or a custom range. Shows a daily bar chart for any tracked nutrient with the goal line, average per logged day, days on goal, calories by meal, and top food sources.
 - **AI cost counter** (Settings): estimated spend today, this month (with a projection at the current pace), last month, and all time. Shows the average cost per logged meal and a per-model token breakdown. The cost of each reply also appears in the chat, and each saved entry records what it cost. Costs are the token counts the provider reports multiplied by the prices in `js/pricing.js`; Claude prices are list prices, OpenAI prices are unverified. You can override any model's price in Settings, which re-prices past usage too.
@@ -66,6 +75,20 @@ The service worker fetches from the network first, so installed copies pick up t
 
 The `pre-push` hook (`.githooks/`, enabled with `git config core.hooksPath .githooks`) runs `scripts/check-private.sh`. It blocks a push if any tracked file contains something shaped like an API key, or matches a pattern in the local, gitignored `.private-patterns`.
 
+## Central database (Supabase)
+
+Schema and rules live in `supabase/migrations/`, and auth settings live in `supabase/config.jsonc` (6-digit email codes, with the template in `supabase/templates/`). All objects sync through one table, `records`, with one row per object and row-level security limiting each user to their own rows. `push_records` keeps whichever version is newest, so a stale device can't overwrite a newer edit.
+
+One-time setup of the hosted project:
+
+1. Create a Supabase project. Pick a region near your users, for example Frankfurt.
+2. `supabase login`, then `supabase link --project-ref <ref>`, then `supabase db push` (applies the migrations) and `supabase config push` (auth settings and the email template).
+3. In the dashboard, under Authentication → URL configuration, set the site URL to the app's URL.
+4. Configure **custom SMTP** under Authentication → Emails. Supabase's built-in sender only delivers to members of your Supabase team and is heavily rate-limited, so other people would never get their codes.
+5. Put the project URL and its **publishable** (anon) key in `js/config.js`. Both are public by design. Never put the secret or service-role key anywhere in this repo.
+
+Local development: `supabase start` runs the same stack in Docker, with emails caught by Mailpit at http://127.0.0.1:54324. Then point the app at it from the browser console with `localStorage.foodLogCloud = JSON.stringify({ url: 'http://127.0.0.1:54321', key: '<publishable key from supabase start>' })`. The CSP only allows `https:` connections, so tests bypass it for the local http URL.
+
 ## Testing
 
 `?mock` replaces the AI with canned answers, so the whole UI can be exercised without a key or cost. There's no test suite yet; changes so far were verified by driving headless Chrome over the DevTools protocol.
@@ -73,6 +96,9 @@ The `pre-push` hook (`.githooks/`, enabled with `git config core.hooksPath .gith
 ## Files
 
 - `js/ai.js`: prompt, JSON schema (built from the nutrient list), and provider calls. Anthropic requests use structured outputs (`output_config.format`) plus server-side refusal fallbacks on models that support them. OpenAI requests use `response_format: json_schema` (strict).
+- `js/cloud.js`: sign-in by email code, session refresh, push/pull sync, and shared products, over plain `fetch` (no Supabase SDK).
+- `js/config.js`: the central database's URL and publishable key. While empty, account features are hidden.
+- `supabase/`: migrations (schema, row-level security, `push_records`, `delete_my_account`), auth config, and the code email template.
 - `js/products.js`: Open Food Facts lookup and unit conversion (its `_100g` values are grams; this app uses mg/µg per nutrient), product → item scaling, and restoring label values after an AI revision.
 - `js/scan.js`: camera, native `BarcodeDetector` or zxing-wasm decoding, and photo downscaling for label reads.
 - `vendor/zxing-wasm/`: the pinned decoder, with hashes and update steps.
@@ -80,5 +106,5 @@ The `pre-push` hook (`.githooks/`, enabled with `git config core.hooksPath .gith
 - `js/pricing.js`: per-model prices (USD per 1M tokens) and cost math. Update it when providers change prices.
 - `js/nutrients.js`: nutrient catalog, default goals, and sum/scale/goal-status helpers.
 - `js/stats.js`: dates, daily totals, range summaries, and CSV.
-- `js/db.js`: IndexedDB wrapper. The `usage` store holds one record per billed AI response, with token counts only and no prompt text. The `products` store holds scanned products by barcode.
+- `js/db.js`: IndexedDB wrapper. The `usage` store holds one record per billed AI response, with token counts only and no prompt text. The `products` store holds scanned products by barcode. The `changes` store queues objects changed locally while the device is linked to an account; writes from the server bypass it.
 - `js/app.js`: UI (Diary, Log, Trends, Settings).

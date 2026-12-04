@@ -1,4 +1,8 @@
-import { db, requestPersistence } from './db.js';
+import { db, requestPersistence, setOnChange } from './db.js';
+import {
+  cloudEnabled, initCloud, currentUser, syncState, sendCode, verifyCode, adoptSession, signOut, deleteAccount,
+  syncNow, sharedProduct, contributeProduct,
+} from './cloud.js';
 import {
   CATALOG, normalizeSettings, allNutrients, trackedNutrients, sumNutrient, sumAll, scaleItem,
   fmt, goalStatus, slugify, MACRO_IDS,
@@ -15,7 +19,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.7.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -124,7 +128,7 @@ function partialMark(sum) {
 
 // ---------------------------------------------------------------- persistence
 
-async function saveSettings() { await db.set('settings', state.settings); }
+async function saveSettings() { await db.putSettings(state.settings); }
 async function saveKeys() { await db.set('keys', state.keys); }
 
 function usageCost(u) { return costOf(u, priceFor(u.model, state.settings.priceOverrides)); }
@@ -637,6 +641,11 @@ async function lookupCode(code) {
   // GS1 prefix 2: a store's own code (weighed deli items, in-store packs). The same number
   // means different things in different stores, so a database match would be a coincidence.
   if (/^2/.test(code) && code.length >= 12) { showNotFound(code, null, null, true); return; }
+  try {
+    const shared = await sharedProduct(code);
+    if (my !== scan.session) return;
+    if (shared && hasNutrition(shared.per100)) { showProduct(shared); return; }
+  } catch { /* the shared table is a bonus; fall through to Open Food Facts */ }
   let found = null, error = null;
   try { found = await lookupOpenFoodFacts(code); } catch (err) { error = err.message; }
   if (my !== scan.session) return;
@@ -738,6 +747,7 @@ function showProduct(product) {
     product.packageSize ? chip(`half pack`, product.packageSize / 2) : null,
   ];
   const srcText = product.updatedAt ? `Saved product${product.source === 'label' ? ' (from a label photo)' : ' (from Open Food Facts)'}`
+    : product.shared ? 'Read from a label photo by another Food Log user. Check the numbers against the pack.'
     : product.source === 'label' ? 'Read from your label photo. Check the numbers against the pack.'
       : 'From Open Food Facts, a crowd-sourced database. Check the numbers against the pack.';
 
@@ -747,6 +757,9 @@ function showProduct(product) {
     const now = new Date().toISOString();
     const rec = { ...product, name: nameInput.value.trim() || product.name, lastAmount: amount, createdAt: product.createdAt || now, updatedAt: now };
     try { await db.putProduct(rec); } catch { /* saving is a convenience; still log the item */ }
+    if (rec.source === 'label' && !rec.shared && state.settings.shareLabels !== false) {
+      contributeProduct(rec).catch(() => { /* sharing is best effort */ });
+    }
     closeScanner();
     addScannedItem(itemFromProduct(rec, amount));
   };
@@ -1412,7 +1425,7 @@ async function renderSettings() {
     goals: () => [nutrientsCard(), mealsCard()],
     ai: () => [aiCard(), voiceCard(), aboutCard()],
     cost: async () => [await usageCard()],
-    data: async () => [await dataCard(), await productsCard(), h('p', { class: 'muted small center' }, `Food Log ${APP_VERSION}${MOCK ? ' · mock mode' : ''}`)],
+    data: async () => [cloudEnabled() ? await accountCard() : null, await dataCard(), await productsCard(), h('p', { class: 'muted small center' }, `Food Log ${APP_VERSION}${MOCK ? ' · mock mode' : ''}`)],
   }[tab];
 
   const noKey = !state.keys[provider] && !MOCK;
@@ -1649,6 +1662,142 @@ function download(name, text, type) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+// ---------------------------------------------------------------- account & sync
+
+const acct = { step: 'email', email: '', busy: false, error: '', confirm: null };
+
+function agoText(iso) {
+  if (!iso) return 'never';
+  const s = Math.round((Date.now() - Date.parse(iso)) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
+let syncTimer = null;
+function scheduleSync(delay = 2500) {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => runSync({ quiet: true }), delay);
+}
+
+async function runSync({ quiet = false } = {}) {
+  if (!cloudEnabled() || !(await currentUser())) return null;
+  try {
+    const r = await syncNow();
+    if (r.changed.has('settings')) state.settings = normalizeSettings(await db.get('settings'));
+    // Re-render views that show synced data; never the Log view, which would reset typing.
+    if (r.changed.size && state.view !== 'add') render();
+    else if (state.view === 'settings' && state.settingsTab === 'data') render();
+    if (!quiet) toast(r.pulled || r.pushed ? `Synced (${r.pushed} up, ${r.pulled} down)` : 'Up to date');
+    return r;
+  } catch (err) {
+    if (!quiet) toast(`Sync failed: ${err.message}`, 'error');
+    if (state.view === 'settings' && state.settingsTab === 'data') render();
+    return null;
+  }
+}
+
+async function accountCard() {
+  const user = await currentUser();
+  const st = await syncState();
+  const pending = (await db.pendingChanges()).length;
+  const card = (...kids) => h('section', { class: 'card account' }, h('h2', null, 'Account & sync'), kids);
+  const busy = acct.busy;
+  const errorLine = acct.error ? h('div', { class: 'error-box' }, acct.error) : null;
+
+  if (user) {
+    const sharing = h('label', { class: 'check' }, h('input', {
+      type: 'checkbox', checked: state.settings.shareLabels !== false,
+      onchange: async e => { state.settings.shareLabels = e.target.checked; await saveSettings(); },
+    }), ' Share nutrition labels I photograph with other users (only the product and its values, nothing about you)');
+    let actions;
+    if (acct.confirm === 'signout') {
+      actions = h('div', { class: 'btn-col' },
+        h('p', { class: 'small' }, 'Keep your diary on this device after signing out?'),
+        h('button', { class: 'btn', disabled: busy, onclick: () => accountAction(() => signOut({ wipe: false }), 'Signed out. Your diary stays on this device.') }, 'Sign out, keep data on this device'),
+        h('button', { class: 'btn danger', disabled: busy, onclick: () => accountAction(() => signOut({ wipe: true }), 'Signed out and removed from this device', true) }, 'Sign out and remove data from this device'),
+        h('button', { class: 'btn ghost', onclick: () => { acct.confirm = null; render(); } }, 'Cancel'));
+    } else if (acct.confirm === 'delete') {
+      actions = h('div', { class: 'btn-col' },
+        h('p', { class: 'small' }, `This permanently deletes ${user.email}'s account and everything synced to it, on every device that syncs. It cannot be undone.`),
+        h('button', { class: 'btn danger', disabled: busy, onclick: () => { if (prompt('Type DELETE to confirm') === 'DELETE') accountAction(() => deleteAccount({ keepLocal: true }), 'Account deleted. Your diary stays on this device only.', true); } }, 'Delete account, keep a copy on this device'),
+        h('button', { class: 'btn danger', disabled: busy, onclick: () => { if (prompt('Type DELETE to confirm') === 'DELETE') accountAction(() => deleteAccount({ keepLocal: false }), 'Account and data deleted', true); } }, 'Delete account and the data on this device'),
+        h('button', { class: 'btn ghost', onclick: () => { acct.confirm = null; render(); } }, 'Cancel'));
+    } else {
+      actions = h('div', { class: 'btn-row' },
+        h('button', { class: 'btn small primary', disabled: busy, onclick: async () => { acct.busy = true; render(); await runSync(); acct.busy = false; render(); } }, busy ? 'Syncing…' : 'Sync now'),
+        h('button', { class: 'btn small', onclick: () => { acct.confirm = 'signout'; render(); } }, 'Sign out'),
+        h('button', { class: 'btn small danger', onclick: () => { acct.confirm = 'delete'; render(); } }, 'Delete account'));
+    }
+    return card(
+      h('p', null, 'Signed in as ', h('b', null, user.email)),
+      h('p', { class: 'muted small' }, `Last synced ${agoText(st?.lastSyncAt)}${pending ? ` · ${pending} change${pending === 1 ? '' : 's'} waiting to upload` : ''}. Your AI keys stay on each device and are never uploaded.`),
+      st?.lastError ? h('div', { class: 'error-box' }, `Last sync failed: ${st.lastError}`) : null,
+      errorLine, actions, sharing);
+  }
+
+  // Signed out
+  const intro = st?.userId
+    ? h('p', { class: 'small' }, `Signed out of ${st.email}. `, pending ? `${pending} change${pending === 1 ? '' : 's'} on this device will upload when you sign in again.` : 'Sign in again to keep syncing.')
+    : h('p', { class: 'small' }, 'Sign in to keep your diary, saved products and settings in sync across your devices. Everything already on this device is uploaded to your account. Your AI keys stay on each device.');
+  let form;
+  if (acct.step === 'email') {
+    const email = h('input', { type: 'email', autocomplete: 'email', inputmode: 'email', placeholder: 'you@example.com', value: acct.email || st?.email || '', 'aria-label': 'Email' });
+    const go = async () => {
+      const v = email.value.trim();
+      if (!/^\S+@\S+\.\S+$/.test(v)) { acct.error = 'Enter your email address.'; render(); return; }
+      acct.email = v; acct.busy = true; acct.error = ''; render();
+      try { await sendCode(v); acct.step = 'code'; } catch (err) { acct.error = err.message; }
+      acct.busy = false; render();
+    };
+    email.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+    form = h('div', { class: 'signin' }, email, h('button', { class: 'btn primary', disabled: busy, onclick: go }, busy ? 'Sending…' : 'Email me a code'));
+  } else {
+    const code = h('input', { type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '10', placeholder: '6-digit code', 'aria-label': 'Code from the email' });
+    const go = async () => {
+      acct.busy = true; acct.error = ''; render();
+      try {
+        const { session, otherAccount } = await verifyCode(acct.email, code.value);
+        let wipe = false;
+        if (otherAccount) {
+          if (!confirm(`This device still holds the diary of ${otherAccount}. Remove it from this device and sign in as ${acct.email}?`)) { acct.busy = false; render(); return; }
+          wipe = true;
+        }
+        await adoptSession(session, { wipe });
+        acct.step = 'email'; acct.busy = false;
+        const r = await runSync({ quiet: true });
+        state.settings = normalizeSettings(await db.get('settings'));
+        toast(r ? `Signed in. ${r.pushed} uploaded, ${r.pulled} downloaded.` : 'Signed in');
+      } catch (err) { acct.error = err.status === 403 || /expired|invalid/i.test(err.message) ? 'That code is wrong or has expired. Try again or request a new one.' : err.message; acct.busy = false; }
+      render();
+    };
+    code.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+    setTimeout(() => code.focus(), 30);
+    form = h('div', null,
+      h('p', { class: 'small' }, `We emailed a code to ${acct.email}. It expires in 10 minutes.`),
+      h('div', { class: 'signin' }, code, h('button', { class: 'btn primary', disabled: busy, onclick: go }, busy ? 'Signing in…' : 'Sign in')),
+      h('button', { class: 'link small', onclick: () => { acct.step = 'email'; acct.error = ''; render(); } }, 'Use a different email or resend'));
+  }
+  return card(intro, errorLine, form,
+    st?.userId ? h('button', {
+      class: 'link danger small', onclick: async () => {
+        if (!confirm(`Remove ${st.email}'s diary from this device? It stays in the account.`)) return;
+        await signOut({ wipe: true }); state.settings = normalizeSettings(await db.get('settings')); toast('Removed from this device'); render();
+      },
+    }, `Remove ${st.email}'s data from this device`) : null);
+}
+
+async function accountAction(fn, message, reloadSettings = false) {
+  acct.busy = true; render();
+  try {
+    await fn();
+    if (reloadSettings) state.settings = normalizeSettings(await db.get('settings'));
+    acct.confirm = null; toast(message);
+  } catch (err) { acct.error = err.message; }
+  acct.busy = false; render();
+}
+
 async function productsCard() {
   const list = (await db.allProducts()).sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
   return h('section', { class: 'card' },
@@ -1728,7 +1877,8 @@ async function importJSON(file) {
 async function deleteAll() {
   const n = (await db.allEntries()).length;
   if (!n) { toast('Nothing to delete'); return; }
-  if (!confirm(`Delete all ${n} entries from this device? Export a backup first if you want to keep them.`)) return;
+  const synced = cloudEnabled() && await currentUser();
+  if (!confirm(`Delete all ${n} entries ${synced ? 'from this device, your account and every device that syncs with it' : 'from this device'}? Export a backup first if you want to keep them.`)) return;
   if (prompt('Type DELETE to confirm') !== 'DELETE') return;
   await db.clearEntries();
   toast('All entries deleted');
@@ -1740,6 +1890,8 @@ async function deleteAll() {
 async function init() {
   state.settings = normalizeSettings(await db.get('settings'));
   state.keys = (await db.get('keys')) || {};
+  setOnChange(() => scheduleSync());
+  const linked = await initCloud();
   applyHash();
   document.querySelectorAll('.tabbar button').forEach(b => b.addEventListener('click', () => {
     if (b.dataset.view === 'add') startAdd(); else go(b.dataset.view);
@@ -1755,6 +1907,12 @@ async function init() {
   });
   await render();
   requestPersistence();
+  if (cloudEnabled()) {
+    if (linked) runSync({ quiet: true });
+    // runSync is a no-op while signed out, so these can stay attached.
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleSync(300); });
+    window.addEventListener('online', () => scheduleSync(300));
+  }
   if ('serviceWorker' in navigator && !MOCK && location.protocol !== 'file:') {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
@@ -1765,4 +1923,4 @@ init().catch(err => {
 });
 
 // Exposed for debugging in the console.
-window.foodLog = { state, db, daysBetween };
+window.foodLog = { state, db, daysBetween, runSync };
