@@ -323,3 +323,10 @@ details.price .row { margin: 8px 0 4px; }
 .voice-interim { font-size: 14px; color: var(--text-2); margin-top: 2px; max-height: 3.9em; overflow: hidden; }
 .voice-row select { flex: 1; min-width: 0; }
 .check input[type="checkbox"] { flex: none; width: 18px; height: 18px; margin: 2px 0 0; }
+
+/* Clear chat + undo toast */
+.clear-chat { display: inline-flex; align-items: center; gap: 2px; }
+.toast.has-action { pointer-events: auto; display: flex; align-items: center; gap: 14px; padding: 8px 8px 8px 16px; }
+.toast-action { background: transparent; border: 0; color: var(--accent); font-weight: 700; padding: 4px 10px; border-radius: 999px; }
+@media (prefers-color-scheme: dark) { .toast-action { color: #1f7a4d; } }
+@media (prefers-color-scheme: light) { .toast-action { color: #7fd8a6; } }

@@ -13,7 +13,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -85,11 +85,16 @@ function s(tag, attrs, ...kids) {
   return el;
 }
 
-function toast(msg, kind = '') {
-  const t = h('div', { class: `toast ${kind}`, role: 'status' }, msg);
+// action: optional {label, fn}, shown as a button (e.g. Undo); such toasts stay up longer.
+function toast(msg, kind = '', action = null) {
+  document.querySelectorAll('.toast.has-action').forEach(el => el.remove());
+  let gone = false;
+  const dismiss = () => { if (gone) return; gone = true; t.classList.remove('show'); setTimeout(() => t.remove(), 300); };
+  const t = h('div', { class: `toast ${kind} ${action ? 'has-action' : ''}`, role: 'status' }, h('span', null, msg),
+    action ? h('button', { class: 'toast-action', onclick: () => { dismiss(); action.fn(); } }, action.label) : null);
   document.body.append(t);
   setTimeout(() => t.classList.add('show'), 10);
-  setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); }, 2600);
+  setTimeout(dismiss, action ? 6000 : 2600);
 }
 
 const STATUS_TEXT = { good: '✓ on goal', warn: '≈ close', over: '▲ over', under: '▼ under' };
@@ -344,13 +349,15 @@ async function renderAdd() {
   const vs = state.voice;
   const head = topbar(c.editingId ? 'Edit entry' : 'Log food',
     h('button', { class: `btn small ${vs.on ? 'primary' : ''} voice-toggle`, 'aria-pressed': String(vs.on), onclick: toggleVoice }, micIcon(), vs.on ? ' Voice on' : ' Voice'),
-    (c.turns.length || c.proposal) ? h('button', {
-      class: 'btn small ghost', onclick: () => {
-        if ((c.turns.length || c.proposal?.dirty) && !confirm('Discard this conversation?')) return;
-        if (vs.on) stopVoice();
-        state.chat = newChat(); render();
-      },
-    }, c.editingId ? 'Cancel' : 'New') : null);
+    c.editingId
+      ? h('button', {
+        class: 'btn small', onclick: () => {
+          if ((c.turns.length || c.proposal?.dirty) && !confirm('Discard your changes to this entry?')) return;
+          if (vs.on) stopVoice();
+          state.chat = newChat(); go('diary');
+        },
+      }, 'Cancel')
+      : (c.turns.length || c.proposal || c.draft) ? h('button', { class: 'btn small clear-chat', 'aria-label': 'Clear chat', onclick: clearChat }, trashIcon(), ' Clear') : null);
 
   const when = h('div', { class: 'when' },
     h('label', null, 'Date ', h('input', { type: 'date', value: c.date, onchange: e => { c.date = e.target.value || c.date; } })),
@@ -422,6 +429,28 @@ async function renderAdd() {
 
   setTimeout(() => autoGrow(ta), 0);
   return h('div', { class: `view add ${vs.on ? 'voice-on' : ''}` }, head, when, thread, vs.on ? voicePanel(c) : strip, composer);
+}
+
+function trashIcon() {
+  return s('svg', { viewBox: '0 0 24 24', class: 'mic-icon', 'aria-hidden': 'true' },
+    s('path', { d: 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 11v6 M14 11v6' }));
+}
+
+// Clear the conversation immediately; Undo restores it for a few seconds.
+function clearChat() {
+  const prev = state.chat;
+  if (state.voice.on) stopVoice();
+  state.chat = newChat({ date: prev.date });
+  render();
+  toast('Chat cleared', '', {
+    label: 'Undo',
+    fn: () => {
+      const cur = state.chat;
+      if (cur.turns.length || cur.proposal || cur.draft) return; // a new chat was started meanwhile
+      state.chat = prev;
+      if (state.view === 'add') render(); else go('add');
+    },
+  });
 }
 
 function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`; }
