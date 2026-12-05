@@ -6,6 +6,10 @@
 //   last pull. Per object, the newest `updated_at` wins, on the server (push_records) and here.
 // - A device belongs to one account at a time. Before a different account signs in, the
 //   previous account's data must be removed from the device.
+// - Storage is either on this device only (not linked) or in the cloud (linked to an
+//   account, with a full copy kept on the device for offline use). Switching to the cloud
+//   uploads everything on the device; switching back (moveToDevice) downloads everything,
+//   checks it arrived, then deletes the account and its data from the server.
 // - Shared products: label reads that users contributed, readable without an account.
 //
 // API keys are never sent here.
@@ -111,12 +115,20 @@ export async function verifyCode(email, code) {
   const r = await request('/auth/v1/verify', { method: 'POST', body: { type: 'email', email, token: code.trim() } });
   const s = toSession(r);
   const st = await syncState();
-  return { session: s, otherAccount: st?.userId && st.userId !== s.user.id ? (st.email || 'another account') : null };
+  return { session: s, otherAccount: isOtherAccount(st, s.user) ? (st.email || 'another account') : null };
+}
+
+// Data on the device belongs to someone else. The same email counts as the same person even
+// with a new user id (the account was deleted, for example by moving to this device, and
+// created again).
+function isOtherAccount(st, user) {
+  if (!st?.userId || st.userId === user.id) return false;
+  return (st.email || '').toLowerCase() !== (user.email || '').toLowerCase();
 }
 
 export async function adoptSession(s, { wipe = false } = {}) {
   const st = await syncState();
-  if (st?.userId && st.userId !== s.user.id) {
+  if (isOtherAccount(st, s.user)) {
     if (!wipe) throw new CloudError('This device holds another account\'s data.', 409);
     await db.wipeSynced();
   }
@@ -133,28 +145,70 @@ export async function adoptSession(s, { wipe = false } = {}) {
   setTracking(true);
 }
 
+// Sign this device out. The account and its data on the server are untouched.
+// Without wipe, the device stays linked to the account while signed out: its copy still
+// belongs to that account, so another person signing in here must remove it first, and
+// changes made meanwhile upload when the same account signs in again.
+// With wipe, the account's data is removed from the device and the device is unlinked.
 export async function signOut({ wipe = false } = {}) {
   const s = await db.get('cloudSession');
   if (s) { try { await request('/auth/v1/logout', { method: 'POST', token: s.access_token, body: {} }); } catch { /* best effort */ } }
   await db.set('cloudSession', null);
-  if (wipe) {
-    await db.wipeSynced();
-    await db.set('cloudSync', null);
-    setTracking(false);
-  }
-  // Without wipe, the device stays linked to the account (changes keep being recorded) so
-  // they upload when the same account signs in again.
+  if (wipe) { await unlink(); await db.wipeSynced(); }
 }
 
-// Deletes the account and everything stored for it on the server. With keepLocal, the
-// device keeps its copy and goes back to working on-device only.
-export async function deleteAccount({ keepLocal = false } = {}) {
-  await authed('/rest/v1/rpc/delete_my_account', { method: 'POST', body: {} });
+// Switch a signed-out device to on-device storage: its copy becomes this device's own data.
+// The account and its data on the server stay as they are.
+export async function stopSyncing() {
+  await signOut({ wipe: false });
+  await unlink();
+}
+
+async function unlink() {
+  setTracking(false);
   await db.set('cloudSession', null);
   await db.set('cloudSync', null);
-  if (keepLocal) { for (const c of await db.pendingChanges()) await db.dropChange(c.key); }
-  else await db.wipeSynced();
-  setTracking(false);
+  for (const c of await db.pendingChanges()) await db.dropChange(c.key);
+}
+
+// Switch from the cloud to this device: download everything in the account, check that
+// every object is now on the device, then delete the account and all its data from the
+// server. Other devices on the account stop syncing and keep their own copies.
+// onStep(text) reports progress. Nothing is deleted if any step before the deletion fails.
+let moving = false;
+export async function moveToDevice(onStep = () => {}) {
+  const st = await syncState();
+  if (!st?.userId) throw new CloudError('This device is not using the cloud.', 400);
+  if (inFlight) await inFlight.catch(() => {});
+  moving = true;
+  let deleting = false;
+  try {
+    if (!(await session())) throw new CloudError('Sign in first, so your data can be downloaded.', 401);
+    onStep('Downloading your data…');
+    const { rows } = await pull({ full: true });
+    onStep('Checking that everything arrived…');
+    const pending = new Set((await db.pendingChanges()).map(c => c.key));
+    let missing = 0;
+    for (const row of rows) {
+      if (row.deleted) continue;
+      if (row.kind === 'settings') { if (!(await db.get('settings'))) missing++; continue; }
+      if (!KINDS[row.kind]) continue;
+      // Absent locally is fine only if this device deleted it after the server's version.
+      if (!(await db.rawGet(row.kind, row.id)) && !pending.has(`${row.kind}:${row.id}`)) missing++;
+    }
+    if (missing) throw new CloudError(`${missing} item${missing === 1 ? '' : 's'} did not reach this device. Nothing was deleted; try again.`, 0);
+    onStep('Deleting your data from the server…');
+    deleting = true;
+    await authed('/rest/v1/rpc/delete_my_account', { method: 'POST', body: {} });
+    await unlink();
+    return { downloaded: rows.filter(r => !r.deleted).length };
+  } catch (err) {
+    if (deleting) err.message += ' Everything is already on this device; try again to finish removing it from the server.';
+    else if (!/Nothing was deleted/.test(err.message)) err.message += ' Nothing was deleted.';
+    throw err;
+  } finally {
+    moving = false;
+  }
 }
 
 // Called at startup: resume change tracking if this device is linked to an account.
@@ -236,27 +290,30 @@ async function apply(row, pending, changed, firstLink) {
   changed.add(kind);
 }
 
-async function pull() {
+// Pull changes since the last pull, or with full every row in the account (returned as rows).
+async function pull({ full = false } = {}) {
   const st = await syncState();
   const firstLink = !!st?.settingsCheck;
   let sawSettings = false;
   let cursor = st?.cursor || 0;
   const changed = new Set();
+  const all = [];
   let pulled = 0;
   const pending = new Map((await db.pendingChanges()).map(c => [c.key, c]));
-  let from = Math.max(0, cursor - PULL_OVERLAP);
+  let from = full ? 0 : Math.max(0, cursor - PULL_OVERLAP);
   for (;;) {
     const rows = await authed(`/rest/v1/records?select=kind,id,data,updated_at,deleted,server_seq&server_seq=gt.${from}&order=server_seq.asc&limit=${PAGE}`);
     for (const row of rows) {
       if (row.kind === 'settings') sawSettings = true;
       await apply(row, pending, changed, firstLink);
       cursor = Math.max(cursor, row.server_seq);
+      if (full) all.push(row);
     }
     pulled += rows.length;
     if (rows.length < PAGE) break;
     from = rows[rows.length - 1].server_seq;
   }
-  return { pulled, changed, cursor, firstLink, sawSettings };
+  return { pulled, changed, cursor, firstLink, sawSettings, rows: all };
 }
 
 let inFlight = null;
@@ -266,6 +323,7 @@ export function syncNow() {
     inFlight = (async () => {
       const st = await syncState();
       if (!st?.userId) throw new CloudError('Not signed in.', 401);
+      if (moving) throw new CloudError('Moving your data to this device.', 409);
       try {
         let pushed = await push();
         const { pulled, changed, cursor, firstLink, sawSettings } = await pull();

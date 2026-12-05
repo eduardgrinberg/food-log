@@ -332,8 +332,8 @@ details.price .row { margin: 8px 0 4px; }
 @media (prefers-color-scheme: light) { .toast-action { color: #7fd8a6; } }
 
 /* Barcode scanning sheet */
-.scan-modal { position: fixed; inset: 0; z-index: 50; background: rgb(0 0 0 / .5); display: flex; align-items: flex-end; justify-content: center; }
-.scan-panel {
+.scan-modal, .sheet-modal { position: fixed; inset: 0; z-index: 50; background: rgb(0 0 0 / .5); display: flex; align-items: flex-end; justify-content: center; }
+.scan-panel, .sheet-panel {
   width: 100%; max-width: 560px; max-height: calc(100dvh - var(--safe-t) - 16px); overflow-y: auto;
   background: var(--bg); border-radius: 18px 18px 0 0; padding: 14px 16px calc(18px + var(--safe-b));
   display: grid; gap: 12px; align-content: start;
@@ -366,3 +366,7 @@ details.price .row { margin: 8px 0 4px; }
 .signin input { flex: 1; min-width: 0; }
 .account .btn-col { margin-top: 8px; }
 .account .check { margin-top: 12px; }
+.storage-toggle { margin: 4px 0 10px; }
+.sheet-panel h2 { margin: 4px 0 0; font-size: 19px; }
+.sheet-panel p { margin: 0; line-height: 1.45; }
+.sheet-status:empty { display: none; }

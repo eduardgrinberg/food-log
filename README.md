@@ -13,7 +13,7 @@ No build step, no dependencies, no server code: plain HTML/CSS/ES modules.
 | API keys | IndexedDB on the phone; never exported, sent only to the chosen provider |
 | AI calls | browser → `api.anthropic.com` / `api.openai.com` / your compatible URL, directly |
 | Barcode lookups | browser → `world.openfoodfacts.org`, the barcode number only |
-| Synced copy (if signed in) | the central database (Supabase Postgres): diary, saved products, usage records, settings. Each account can read only its own rows |
+| Cloud copy (if Storage is Cloud) | the central database (Supabase Postgres): diary, saved products, usage records, settings. Each account can read only its own rows |
 | Shared products | the central database: nutrition values read from label photos, readable by everyone |
 
 What leaves the phone on each AI request: your typed text, the "About you" context from Settings, and (if enabled) everything logged on the entry's day plus names and macros of foods logged in the last 60 days. A label photo goes to the same AI provider. A barcode lookup sends only the number to Open Food Facts. If you sign in, your diary, saved products, usage records and settings are also kept in the central database. API keys never leave the device. Nothing else goes anywhere.
@@ -33,12 +33,16 @@ The browser can evict storage for sites that aren't installed. **Install the app
   - Each product is saved with its per-100 g values and your last amount. Manage them in Settings → Data → Saved products.
   - Scanning uses the browser's `BarcodeDetector` where it exists (Chrome on Android). Safari on iPhone has none, so the bundled [zxing-wasm](vendor/zxing-wasm/README.md) decoder (~1 MB, loaded on first scan) does it there.
   - Label values are carbohydrates *as printed*: many non-US labels exclude fiber from carbohydrates, while the AI estimates include it. The label reader notes which it saw.
-- **Accounts and sync** (Settings → Data, once the central database is configured):
+- **Storage: This device or Cloud** (Settings → Data, once the central database is configured). A sheet explains what will move before anything happens.
+  - **This device → Cloud** uploads everything on the device to an account. The device keeps a full copy and keeps working offline.
+  - **Cloud → This device** downloads everything in the account and checks that it all arrived. Only then does it delete the account and its data from the server. Other devices on the account stop syncing and keep their copies. If any step fails before the deletion, nothing is deleted.
+  - **Sign out of this device** leaves the account and the server untouched. The copy on the device still belongs to that account until you choose This device or remove it.
+- **Accounts and sync:**
   - Sign in with your email and a 6-digit code. It's a code rather than a link because on iPhone a link opens in Safari, whose storage is separate from the installed app.
   - On first sign-in, everything already on the device is uploaded. Each device keeps a full local copy and works offline; changes queue and upload when back online.
   - Sync runs on open, when the app returns to the foreground, and a few seconds after each change. For each entry, product or setting, the most recent change wins.
   - A device belongs to one account at a time. Before someone else signs in on it, the previous account's data has to be removed from the device, and the app asks first.
-  - API keys are never uploaded, and voice settings stay per device. Sign-out can keep or remove the data on the device. **Delete account** removes everything on the server.
+  - API keys are never uploaded, and voice settings stay per device. Signing in again with the same email counts as the same person, even after the account was deleted and recreated.
   - Label photos that users read are shared as product values, without the user or the amounts, so the next person to scan the product skips the photo. This can be turned off.
 - **Diary**: daily totals against goals, entries grouped by meal, with edit, log again and delete. The date picker allows back-logging.
 - **Trends**: 7/30/90 days, this or last month, or a custom range. Shows a daily bar chart for any tracked nutrient with the goal line, average per logged day, days on goal, calories by meal, and top food sources.

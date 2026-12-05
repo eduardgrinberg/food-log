@@ -15,6 +15,7 @@ Food Log: a phone-installable PWA for AI-estimated calorie and nutrient logging.
   - Only the publishable key goes in `js/config.js`. The secret or service-role key must never appear in this repo.
   - A device belongs to one account at a time. Do not relax the check in `adoptSession` that requires removing another account's data first, because a shared phone would otherwise merge one person's diary into another's account.
   - API keys are never synced.
+  - Storage is either This device (not linked) or Cloud (linked, with a full copy on the device). `moveToDevice` must download everything and check it arrived *before* calling `delete_my_account`; do not reorder those steps. Signing out without wiping keeps the device linked, so its copy still counts as that account's data. Only `stopSyncing` or `moveToDevice` makes it the device's own.
   - When syncing, the newest `updated_at` wins, both in `push_records` and in `apply` in `cloud.js`. Keep the two in step.
   - Tests run against `supabase start` (Docker), reading sign-in codes from Mailpit.
   - Keep `enable_confirmations = true` under `auth.email` in `supabase/config.jsonc`. With it off, anyone could create a password account under someone else's email; that person's later code sign-in would land in the attacker's account.

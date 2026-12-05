@@ -1,6 +1,6 @@
 import { db, requestPersistence, setOnChange } from './db.js';
 import {
-  cloudEnabled, initCloud, currentUser, syncState, sendCode, verifyCode, adoptSession, signOut, deleteAccount,
+  cloudEnabled, initCloud, currentUser, syncState, sendCode, verifyCode, adoptSession, signOut, stopSyncing, moveToDevice,
   syncNow, sharedProduct, contributeProduct,
 } from './cloud.js';
 import {
@@ -19,7 +19,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.7.1';
+const APP_VERSION = '1.8.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -164,7 +164,7 @@ function applyHash() {
   state.view = VIEWS[v] ? v : 'diary';
   if (v === 'settings' && sub) state.settingsTab = sub;
 }
-window.addEventListener('popstate', () => { closeScanner(); applyHash(); if (state.view !== 'add' && state.voice.on) stopVoice(); render(); });
+window.addEventListener('popstate', () => { closeScanner(); closeSheet(); applyHash(); if (state.view !== 'add' && state.voice.on) stopVoice(); render(); });
 
 let renderSeq = 0;
 async function render() {
@@ -1425,7 +1425,7 @@ async function renderSettings() {
     goals: () => [nutrientsCard(), mealsCard()],
     ai: () => [aiCard(), voiceCard(), aboutCard()],
     cost: async () => [await usageCard()],
-    data: async () => [cloudEnabled() ? await accountCard() : null, await dataCard(), await productsCard(), h('p', { class: 'muted small center' }, `Food Log ${APP_VERSION}${MOCK ? ' · mock mode' : ''}`)],
+    data: async () => [cloudEnabled() ? await storageCard() : null, await dataCard(), await productsCard(), h('p', { class: 'muted small center' }, `Food Log ${APP_VERSION}${MOCK ? ' · mock mode' : ''}`)],
   }[tab];
 
   const noKey = !state.keys[provider] && !MOCK;
@@ -1664,7 +1664,7 @@ function download(name, text, type) {
 
 // ---------------------------------------------------------------- account & sync
 
-const acct = { step: 'email', email: '', busy: false, error: '', confirm: null };
+const acct = { step: 'email', email: '', busy: false, error: '', confirm: null, joining: false };
 
 function agoText(iso) {
   if (!iso) return 'never';
@@ -1698,13 +1698,131 @@ async function runSync({ quiet = false } = {}) {
   }
 }
 
-async function accountCard() {
+// ---- confirmation sheet: explains a data move before it happens, then shows its progress
+
+let sheet = null;
+function closeSheet() {
+  if (!sheet || sheet.busy) return;
+  sheet.el.remove(); document.removeEventListener('keydown', sheetKeys); sheet = null;
+}
+function sheetKeys(e) { if (e.key === 'Escape') closeSheet(); }
+
+// run(step) does the work; step(text) shows progress. A thrown error is shown in the sheet,
+// which stays open so the user can retry or cancel.
+function confirmSheet({ title, body, confirmLabel, danger = false, run }) {
+  closeSheet();
+  const el = h('div', { class: 'sheet-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, onclick: e => { if (e.target === el) closeSheet(); } });
+  sheet = { el, busy: false };
+  const status = h('div', { class: 'sheet-status', role: 'status' });
+  const ok = h('button', { class: `btn ${danger ? 'danger' : 'primary'}` }, confirmLabel);
+  const cancel = h('button', { class: 'btn ghost' }, 'Cancel');
+  cancel.onclick = closeSheet;
+  ok.onclick = async () => {
+    const mine = sheet;
+    mine.busy = true; ok.disabled = cancel.disabled = true; status.className = 'sheet-status muted';
+    const step = text => { status.replaceChildren(h('span', { class: 'dots' }, h('i'), h('i'), h('i')), ` ${text}`); };
+    step('Working…');
+    try {
+      await run(step);
+      mine.busy = false; closeSheet();
+    } catch (err) {
+      mine.busy = false; ok.disabled = cancel.disabled = false;
+      status.className = 'sheet-status error-box'; status.textContent = err.message;
+    }
+  };
+  el.append(h('div', { class: 'sheet-panel' }, h('h2', null, title), body.map(t => h('p', null, t)), status, h('div', { class: 'btn-col' }, ok, cancel)));
+  document.body.append(el);
+  document.addEventListener('keydown', sheetKeys);
+  ok.focus();
+}
+
+async function localCounts() {
+  const [e, p, u] = await Promise.all([db.allEntries(), db.allProducts(), db.allUsage()]);
+  return { entries: e.length, products: p.length, usage: u.length };
+}
+const plural = (n, word, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
+
+async function askMoveToCloud() {
+  const c = await localCounts();
+  const what = c.entries || c.products
+    ? `Your ${plural(c.entries, 'entry', 'entries')}, ${plural(c.products, 'saved product')} and settings`
+    : 'Your settings, and everything you log from now on,';
+  confirmSheet({
+    title: 'Move your data to the cloud?',
+    body: [
+      `${what} will be uploaded to a Food Log account, stored with Supabase in the EU.`,
+      'This device keeps a copy, so the app still works offline. Every device you sign in on gets the same diary.',
+      'Your AI keys stay on this device and are never uploaded. If the account already has data, the two are merged.',
+    ],
+    confirmLabel: 'Continue',
+    run: async () => { acct.joining = true; acct.step = 'email'; acct.error = ''; render(); },
+  });
+}
+
+async function askMoveToDevice(email) {
+  const c = await localCounts();
+  confirmSheet({
+    title: 'Move your data to this device?',
+    body: [
+      `Everything in ${email}'s account will be downloaded to this device. Once it is all here, it is deleted from the server together with the account.`,
+      'Other devices signed in to this account stop syncing and keep the copy they have.',
+      `From then on your diary (${plural(c.entries, 'entry', 'entries')} so far) is only on this device. Export a backup now and then.`,
+      'Nutrition labels you shared stay available to other users, without your name.',
+    ],
+    confirmLabel: 'Move to this device',
+    danger: true,
+    run: async step => {
+      const r = await moveToDevice(step);
+      state.settings = normalizeSettings(await db.get('settings'));
+      acct.confirm = null;
+      toast(`Moved to this device (${r.downloaded} items). The account is deleted.`);
+      render();
+    },
+  });
+}
+
+async function askLeaveSignedOut(email) {
+  const c = await localCounts();
+  confirmSheet({
+    title: 'Stop syncing on this device?',
+    body: [
+      `This device keeps its ${plural(c.entries, 'entry', 'entries')} and works on its own from now on.`,
+      `You are signed out of ${email}, so the account and its data on the server stay as they are. To move them here and delete them from the server, sign in first.`,
+    ],
+    confirmLabel: 'Stop syncing',
+    run: async () => { await stopSyncing(); toast('This device now stores your data on its own'); render(); },
+  });
+}
+
+// Storage: on this device only, or in the cloud (an account, with a full copy kept here).
+async function storageCard() {
   const user = await currentUser();
   const st = await syncState();
-  const pending = (await db.pendingChanges()).length;
-  const card = (...kids) => h('section', { class: 'card account' }, h('h2', null, 'Account & sync'), kids);
+  const linked = !!st?.userId;
+  const cloud = linked || acct.joining;
+  const pending = linked ? (await db.pendingChanges()).length : 0;
   const busy = acct.busy;
   const errorLine = acct.error ? h('div', { class: 'error-box' }, acct.error) : null;
+
+  const toggle = h('div', { class: 'segmented storage-toggle', role: 'radiogroup', 'aria-label': 'Where your data is stored' },
+    h('button', {
+      class: cloud ? '' : 'active', role: 'radio', 'aria-checked': String(!cloud), disabled: busy,
+      onclick: () => {
+        if (!cloud) return;
+        if (!linked) { acct.joining = false; acct.error = ''; render(); }
+        else if (user) askMoveToDevice(user.email);
+        else askLeaveSignedOut(st.email);
+      },
+    }, 'This device'),
+    h('button', {
+      class: cloud ? 'active' : '', role: 'radio', 'aria-checked': String(cloud), disabled: busy,
+      onclick: () => { if (!cloud) askMoveToCloud(); },
+    }, 'Cloud'));
+  const card = (...kids) => h('section', { class: 'card account' }, h('h2', null, 'Storage'), toggle, kids);
+
+  if (!cloud) {
+    return card(h('p', { class: 'muted small' }, 'Your diary, saved products and settings are stored only on this device. Export a backup now and then: a lost or reset phone loses them. Choose Cloud to keep them in an account and use them on several devices.'));
+  }
 
   if (user) {
     const sharing = h('label', { class: 'check' }, h('input', {
@@ -1714,33 +1832,26 @@ async function accountCard() {
     let actions;
     if (acct.confirm === 'signout') {
       actions = h('div', { class: 'btn-col' },
-        h('p', { class: 'small' }, 'Keep your diary on this device after signing out?'),
-        h('button', { class: 'btn', disabled: busy, onclick: () => accountAction(() => signOut({ wipe: false }), 'Signed out. Your diary stays on this device.') }, 'Sign out, keep data on this device'),
-        h('button', { class: 'btn danger', disabled: busy, onclick: () => accountAction(() => signOut({ wipe: true }), 'Signed out and removed from this device', true) }, 'Sign out and remove data from this device'),
-        h('button', { class: 'btn ghost', onclick: () => { acct.confirm = null; render(); } }, 'Cancel'));
-    } else if (acct.confirm === 'delete') {
-      actions = h('div', { class: 'btn-col' },
-        h('p', { class: 'small' }, `This permanently deletes ${user.email}'s account and everything synced to it, on every device that syncs. It cannot be undone.`),
-        h('button', { class: 'btn danger', disabled: busy, onclick: () => { if (prompt('Type DELETE to confirm') === 'DELETE') accountAction(() => deleteAccount({ keepLocal: true }), 'Account deleted. Your diary stays on this device only.', true); } }, 'Delete account, keep a copy on this device'),
-        h('button', { class: 'btn danger', disabled: busy, onclick: () => { if (prompt('Type DELETE to confirm') === 'DELETE') accountAction(() => deleteAccount({ keepLocal: false }), 'Account and data deleted', true); } }, 'Delete account and the data on this device'),
+        h('p', { class: 'small' }, `Sign out on this device only? ${user.email}'s account keeps its data, and other devices keep syncing.`),
+        h('button', { class: 'btn', disabled: busy, onclick: () => accountAction(() => signOut({ wipe: false }), 'Signed out. The copy stays on this device.') }, 'Sign out, keep a copy on this device'),
+        h('button', { class: 'btn danger', disabled: busy, onclick: () => accountAction(() => signOut({ wipe: true }), 'Signed out and removed from this device', true) }, 'Sign out and remove the data from this device'),
         h('button', { class: 'btn ghost', onclick: () => { acct.confirm = null; render(); } }, 'Cancel'));
     } else {
       actions = h('div', { class: 'btn-row' },
         h('button', { class: 'btn small primary', disabled: busy, onclick: async () => { acct.busy = true; render(); await runSync(); acct.busy = false; render(); } }, busy ? 'Syncing…' : 'Sync now'),
-        h('button', { class: 'btn small', onclick: () => { acct.confirm = 'signout'; render(); } }, 'Sign out'),
-        h('button', { class: 'btn small danger', onclick: () => { acct.confirm = 'delete'; render(); } }, 'Delete account'));
+        h('button', { class: 'btn small', onclick: () => { acct.confirm = 'signout'; render(); } }, 'Sign out of this device'));
     }
     return card(
-      h('p', null, 'Signed in as ', h('b', null, user.email)),
-      h('p', { class: 'muted small' }, `Last synced ${agoText(st?.lastSyncAt)}${pending ? ` · ${pending} change${pending === 1 ? '' : 's'} waiting to upload` : ''}. Your AI keys stay on each device and are never uploaded.`),
+      h('p', null, 'Synced with ', h('b', null, user.email)),
+      h('p', { class: 'muted small' }, `Last synced ${agoText(st?.lastSyncAt)}${pending ? ` · ${plural(pending, 'change')} waiting to upload` : ''}. This device keeps a full copy for offline use. Your AI keys stay on each device and are never uploaded.`),
       st?.lastError ? h('div', { class: 'error-box' }, `Last sync failed: ${st.lastError}`) : null,
       errorLine, actions, sharing);
   }
 
-  // Signed out
-  const intro = st?.userId
-    ? h('p', { class: 'small' }, `Signed out of ${st.email}. `, pending ? `${pending} change${pending === 1 ? '' : 's'} on this device will upload when you sign in again.` : 'Sign in again to keep syncing.')
-    : h('p', { class: 'small' }, 'Sign in to keep your diary, saved products and settings in sync across your devices. Everything already on this device is uploaded to your account. Your AI keys stay on each device.');
+  // Cloud chosen but not signed in: finishing a move to the cloud, or a session that ended.
+  const intro = linked
+    ? h('p', { class: 'small' }, `Signed out of ${st.email}. Sign in again to keep syncing, or choose This device to keep using the copy here on its own.`)
+    : h('p', { class: 'small' }, 'Sign in with your email to finish moving your data to the cloud. New here? The same step creates your account.');
   let form;
   if (acct.step === 'email') {
     const email = h('input', { type: 'email', autocomplete: 'email', inputmode: 'email', placeholder: 'you@example.com', value: acct.email || st?.email || '', 'aria-label': 'Email' });
@@ -1752,6 +1863,7 @@ async function accountCard() {
       acct.busy = false; render();
     };
     email.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+    if (!linked) setTimeout(() => { if (!email.value) email.focus(); }, 30);
     form = h('div', { class: 'signin' }, email, h('button', { class: 'btn primary', disabled: busy, onclick: go }, busy ? 'Sending…' : 'Email me a code'));
   } else {
     const code = h('input', { type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '10', placeholder: '6-digit code', 'aria-label': 'Code from the email' });
@@ -1765,10 +1877,10 @@ async function accountCard() {
           wipe = true;
         }
         await adoptSession(session, { wipe });
-        acct.step = 'email'; acct.busy = false;
+        acct.step = 'email'; acct.busy = false; acct.joining = false;
         const r = await runSync({ quiet: true });
         state.settings = normalizeSettings(await db.get('settings'));
-        toast(r ? `Signed in. ${r.pushed} uploaded, ${r.pulled} downloaded.` : 'Signed in');
+        toast(r ? `Your data is in the cloud (${plural(r.pushed, 'item')} uploaded)` : 'Signed in');
       } catch (err) { acct.error = err.status === 403 || /expired|invalid/i.test(err.message) ? 'That code is wrong or has expired. Try again or request a new one.' : err.message; acct.busy = false; }
       render();
     };
@@ -1780,7 +1892,7 @@ async function accountCard() {
       h('button', { class: 'link small', onclick: () => { acct.step = 'email'; acct.error = ''; render(); } }, 'Use a different email or resend'));
   }
   return card(intro, errorLine, form,
-    st?.userId ? h('button', {
+    linked ? h('button', {
       class: 'link danger small', onclick: async () => {
         if (!confirm(`Remove ${st.email}'s diary from this device? It stays in the account.`)) return;
         await signOut({ wipe: true }); state.settings = normalizeSettings(await db.get('settings')); toast('Removed from this device'); render();
