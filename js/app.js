@@ -19,7 +19,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.9.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -49,6 +49,7 @@ function newChat(overrides = {}) {
     editingId: null,
     editingEntry: null,
     draft: '',
+    photo: null,        // meal photo waiting to be sent: {base64, mediaType, url}
     showAll: false,
     usage: { requests: 0, input: 0, output: 0, cost: 0, unpriced: 0, models: [] },
     ...overrides,
@@ -363,7 +364,7 @@ async function renderAdd() {
           state.chat = newChat(); go('diary');
         },
       }, 'Cancel')
-      : (c.turns.length || c.proposal || c.draft) ? h('button', { class: 'btn small clear-chat', 'aria-label': 'Clear chat', onclick: clearChat }, trashIcon(), ' Clear') : null);
+      : (c.turns.length || c.proposal || c.draft || c.photo) ? h('button', { class: 'btn small clear-chat', 'aria-label': 'Clear chat', onclick: clearChat }, trashIcon(), ' Clear') : null);
 
   const when = h('div', { class: 'when' },
     h('label', null, 'Date ', h('input', { type: 'date', value: c.date, onchange: e => { c.date = e.target.value || c.date; } })),
@@ -375,7 +376,7 @@ async function renderAdd() {
     thread.append(h('div', { class: 'hint' },
       h('p', null, 'Describe what you ate or drank, in your own words. Amounts help, but rough is fine.'),
       h('p', { class: 'muted small' }, 'e.g. “2 eggs fried in a tsp of olive oil, a slice of sourdough with 20 g butter, black coffee”'),
-      h('p', { class: 'muted small' }, 'For a packaged food, tap ', barcodeIcon(), ' to scan its barcode.'),
+      h('p', { class: 'muted small' }, 'Tap ', cameraIcon(), ' to photograph your meal, or ', barcodeIcon(), ' to scan a packaged food’s barcode.'),
       MOCK ? h('p', { class: 'warn-text small' }, 'Mock mode: answers are canned, no AI is called.') : null));
     if (recent.length) {
       thread.append(h('div', { class: 'recent' },
@@ -388,7 +389,12 @@ async function renderAdd() {
 
   const lastAssistantIdx = c.turns.map(t => t.role).lastIndexOf('assistant');
   c.turns.forEach((t, i) => {
-    if (t.role === 'user') { thread.append(h('div', { class: 'bubble user' }, t.display ?? t.content)); return; }
+    if (t.role === 'user') {
+      thread.append(h('div', { class: `bubble user ${t.image ? 'has-photo' : ''}` },
+        t.image ? h('img', { class: 'meal-photo', src: t.image.url, alt: 'Meal photo' }) : null,
+        t.display ?? t.content));
+      return;
+    }
     const turn = t.turn;
     const isLast = i === lastAssistantIdx;
     const b = h('div', { class: 'bubble ai' }, turn.message || (turn.kind === 'proposal' ? 'Here is my estimate:' : ''));
@@ -418,13 +424,20 @@ async function renderAdd() {
   if (c.proposal) thread.append(proposalCard(c));
 
   const ta = h('textarea', {
-    id: 'composer', rows: 1, placeholder: c.proposal ? 'Add or correct…' : 'What did you eat?',
+    id: 'composer', rows: 1, placeholder: c.photo ? 'Add a note…' : c.proposal ? 'Add or correct…' : 'What did you eat?',
     value: c.draft, disabled: c.pending,
     oninput: e => { c.draft = e.target.value; autoGrow(e.target); },
     onkeydown: e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); } },
   });
   const dictating = !vs.on && vs.phase === 'listening';
-  const composer = h('div', { class: 'composer' }, ta,
+  // No capture attribute: the phone offers both the camera and the photo library.
+  const photoInput = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: e => { const f = e.target.files[0]; e.target.value = ''; if (f) attachPhoto(f); } });
+  const attachment = c.photo ? h('div', { class: 'attach-row' },
+    h('img', { class: 'attach-thumb', src: c.photo.url, alt: 'Meal photo to send' }),
+    h('span', { class: 'muted small' }, 'Photo attached. Add a note or send it as is.'),
+    h('button', { class: 'link small', disabled: c.pending, onclick: () => { c.photo = null; render(); } }, 'Remove')) : null;
+  const composer = h('div', { class: `composer ${c.photo ? 'with-photo' : ''}` }, attachment, ta,
+    h('button', { class: 'mic photo-btn', 'aria-label': 'Photograph your meal', disabled: c.pending, onclick: () => photoInput.click() }, cameraIcon()), photoInput,
     h('button', { class: 'mic scan-btn', 'aria-label': 'Scan a barcode', disabled: c.pending, onclick: openScanner }, barcodeIcon()),
     !vs.on ? h('button', {
       class: `mic ${dictating ? 'live' : ''}`, 'aria-label': dictating ? 'Stop dictation' : 'Dictate', disabled: c.pending,
@@ -436,7 +449,27 @@ async function renderAdd() {
     h('button', { class: 'link small', onclick: () => vs.rec?.stop() }, 'done')) : null;
 
   setTimeout(() => autoGrow(ta), 0);
-  return h('div', { class: `view add ${vs.on ? 'voice-on' : ''}` }, head, when, thread, vs.on ? voicePanel(c) : strip, composer);
+  return h('div', { class: `view add ${vs.on ? 'voice-on' : ''} ${c.photo ? 'with-photo' : ''}` }, head, when, thread, vs.on ? voicePanel(c) : strip, composer);
+}
+
+function cameraIcon() {
+  return s('svg', { viewBox: '0 0 24 24', class: 'mic-icon', 'aria-hidden': 'true' },
+    s('path', { d: 'M4 8h3l2-3h6l2 3h3v11H4z' }), s('circle', { cx: 12, cy: 13, r: 3.5 }));
+}
+
+// Shrink a meal photo for the AI. 1280 px on the long edge is plenty to recognise food and
+// judge portions, at about two thirds of the tokens of a full-size image.
+async function attachPhoto(file) {
+  const c = state.chat;
+  try {
+    const img = await photoForAI(file, 1280);
+    if (state.chat !== c) return;
+    c.photo = { base64: img.base64, mediaType: img.mediaType, url: `data:${img.mediaType};base64,${img.base64}` };
+    render();
+    setTimeout(() => document.getElementById('composer')?.focus(), 30);
+  } catch {
+    toast('Could not open that photo. Try another one.', 'error');
+  }
 }
 
 function trashIcon() {
@@ -454,7 +487,7 @@ function clearChat() {
     label: 'Undo',
     fn: () => {
       const cur = state.chat;
-      if (cur.turns.length || cur.proposal || cur.draft) return; // a new chat was started meanwhile
+      if (cur.turns.length || cur.proposal || cur.draft || cur.photo) return; // a new chat was started meanwhile
       state.chat = prev;
       if (state.view === 'add') render(); else go('add');
     },
@@ -496,12 +529,14 @@ function sendAnswers(turn) {
 async function send(textArg) {
   const c = state.chat;
   const text = (textArg ?? c.draft).trim();
-  if (!text || c.pending) return;
-  if (textArg === undefined) c.draft = '';
+  const photo = textArg === undefined ? c.photo : null;
+  if ((!text && !photo) || c.pending) return;
+  if (textArg === undefined) { c.draft = ''; c.photo = null; }
+  const said = text || 'This is a photo of what I ate.';
 
   // The model only sees text, so tell it about context it can't otherwise see:
   // an entry being edited, or manual edits made to its last proposal.
-  let content = text;
+  let content = said;
   const wasDirty = !!c.proposal?.dirty;
   if (c.proposal && (c.proposal.dirty || !c.turns.length)) {
     const items = finalItems(c.proposal);
@@ -510,10 +545,10 @@ async function send(textArg) {
     const why = !c.turns.length
       ? (scanned ? 'Here is the entry so far' : 'Here is an entry I logged before')
       : (scanned ? 'This is the current version of the entry (I edited it or added scanned products)' : 'I edited your last proposal by hand; this is the current version');
-    content = `${why}:\n${JSON.stringify(current)}\n\n${text}`;
+    content = `${why}:\n${JSON.stringify(current)}\n\n${said}`;
     c.proposal.dirty = false;
   }
-  c.turns.push({ role: 'user', content, display: text });
+  c.turns.push({ role: 'user', content, display: text, ...(photo ? { image: photo } : {}) });
   c.pending = true; c.error = null; c.answers = {};
   render();
 
@@ -526,7 +561,7 @@ async function send(textArg) {
       : [];
     const logDate = state.settings.sendHistory ? c.date : null;
     const now = `${new Date().toLocaleString('en-GB', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' })} (${timeZone() || 'local time'}); this entry will be logged on ${c.date} at ${c.time}`;
-    const conversation = c.turns.map(t => ({ role: t.role, content: t.content, raw: t.raw, provider: t.provider }));
+    const conversation = c.turns.map(t => ({ role: t.role, content: t.content, image: t.image, raw: t.raw, provider: t.provider }));
     let turnCost = 0, turnUnpriced = false;
     const onUsage = async u => {
       const cost = await addChatUsage(c, u, 'log');
@@ -545,7 +580,7 @@ async function send(textArg) {
     // Roll back the user turn so it can be retried, and put the text back in the box.
     c.turns.pop();
     if (c.proposal) c.proposal.dirty = wasDirty;
-    if (textArg === undefined) c.draft = text;
+    if (textArg === undefined) { c.draft = text; c.photo = photo; }
     c.error = humanError(err);
   } finally {
     c.pending = false;
@@ -1106,7 +1141,8 @@ async function acceptProposal() {
   const c = state.chat, p = c.proposal;
   const items = finalItems(p);
   const firstUser = c.turns.find(t => t.role === 'user');
-  const userText = c.turns.filter(t => t.role === 'user').map(t => t.display ?? t.content);
+  // A photo sent without words is recorded as "(photo)"; the photo itself is not kept.
+  const userText = c.turns.filter(t => t.role === 'user').map(t => t.display || (t.image ? '(photo)' : t.content));
   const [hh, mm] = (c.time || '12:00').split(':').map(Number);
   const when = parseDate(c.date); when.setHours(hh, mm, 0, 0);
   const prev = c.editingEntry;

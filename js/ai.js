@@ -85,6 +85,13 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 - Items the user shows you with a "source" field ("label" or "openfoodfacts") come from the product's own nutrition label. Copy them into every proposal with the same name and values; change only the amount (scaling every value) if the user says they ate a different amount.
 - If the message is not about food or drink, reply with kind "question" asking what they consumed.
 
+## Photos of a meal
+- The user may attach a photo of what they ate, with or without words. Identify each visible food and drink, and estimate portions from visual cues: plate and bowl size (a dinner plate is about 26 cm across), cutlery, hands, cups, packaging.
+- When the user's words and the photo disagree, trust the words.
+- A photo cannot show cooking oil, butter, sugar in a drink, fillings, or what is under a sauce. Ask about these only under the 15% rule above; otherwise assume something typical for the dish and state it in assumptions.
+- If the photo shows more than one person's food, a shared dish, or a package they may not have finished, ask how much they ate.
+- Confidence for items judged from a photo is at most medium, unless a label or a weighed amount is visible.
+
 ## How to fill a proposal
 - One item per distinct food or drink. Split composite dishes into parts only when that makes the estimate better (e.g. cooking oil, sauce, dressing).
 - name: short and specific, including brand when known. amount: the portion in plain words, as the user would say it ("2 large eggs", "1 cup cooked rice"). grams: your estimate of the edible weight in grams (ml for drinks), or null.
@@ -230,7 +237,19 @@ export function normalizeTurn(parsed, nutrients) {
   };
 }
 
-// conversation: [{role:'user'|'assistant', content:string, raw?, provider?}]
+// A user turn may carry a meal photo (image: {base64, mediaType}). It goes in that turn's
+// content, in each provider's own format, and is re-sent with every later turn of the chat.
+function withImages(conversation, provider) {
+  return conversation.map(t => {
+    if (t.role !== 'user' || !t.image) return t;
+    const img = provider === 'anthropic'
+      ? { type: 'image', source: { type: 'base64', media_type: t.image.mediaType, data: t.image.base64 } }
+      : { type: 'image_url', image_url: { url: `data:${t.image.mediaType};base64,${t.image.base64}`, detail: 'high' } };
+    return { ...t, content: [img, { type: 'text', text: t.content }] };
+  });
+}
+
+// conversation: [{role:'user'|'assistant', content:string, image?, raw?, provider?}]
 // onUsage({provider, model, input, output, cacheRead, cacheWrite}) is called once per billed
 // response, before the reply is validated, so failed-but-billed calls are still counted.
 export async function runTurn({ settings, keys, conversation, history, dayLog, logDate, now, onUsage }) {
@@ -245,10 +264,10 @@ export async function runTurn({ settings, keys, conversation, history, dayLog, l
   const report = async (usage, usedModel) => { if (usage) await onUsage?.({ provider, model: usedModel, ...usage }); };
   let result;
   if (provider === 'anthropic') {
-    result = await callAnthropic({ key, model, effort: settings.effort, system, schema, conversation, onUsage: report });
+    result = await callAnthropic({ key, model, effort: settings.effort, system, schema, conversation: withImages(conversation, provider), onUsage: report });
   } else {
     const baseUrl = provider === 'openai' ? 'https://api.openai.com/v1' : settings.compatibleBaseUrl;
-    result = await callOpenAI({ key, baseUrl, model, system, schema, conversation, onUsage: report });
+    result = await callOpenAI({ key, baseUrl, model, system, schema, conversation: withImages(conversation, provider), onUsage: report });
   }
   return { turn: normalizeTurn(result.parsed, nutrients), raw: result.raw, text: result.text, provider, model: result.model || model, usage: result.usage };
 }
@@ -260,6 +279,21 @@ export async function mockTurn({ settings, conversation, onUsage }) {
   await onUsage?.({ provider: 'mock', model: settings.models[settings.provider] || 'claude-sonnet-5-5', input: first ? 2600 : 3400, output: first ? 400 : 2300, cacheRead: 0, cacheWrite: 0 });
   const userTurns = conversation.filter(t => t.role === 'user');
   const z = () => Object.fromEntries(nutrients.map(n => [n.id, null]));
+  if (userTurns.length === 1 && userTurns[0].image) {
+    const chicken = { ...z(), calories: 248, protein: 46.5, carbs: 0, fat: 5.4, fiber: 0, sugar: 0, sodium: 110, sat_fat: 1.5 };
+    const salad = { ...z(), calories: 140, protein: 2.5, carbs: 9, fat: 11, fiber: 3, sugar: 5, sodium: 160, sat_fat: 1.6 };
+    return {
+      turn: normalizeTurn({
+        kind: 'proposal', message: 'From the photo: grilled chicken with a green salad.', speech: 'Grilled chicken, 248 calories, and a green salad with dressing, 140 calories. That is 388 calories. Should I log it?', meal: 'Lunch', questions: [],
+        assumptions: ['Chicken breast about 150 g, judged against a 26 cm plate', '1 tbsp olive oil dressing on the salad'],
+        items: [
+          { name: 'Grilled chicken breast', amount: '1 piece (~150 g)', grams: 150, confidence: 'medium', nutrients: chicken },
+          { name: 'Green salad with olive oil dressing', amount: '1 side portion', grams: 180, confidence: 'low', nutrients: salad },
+        ],
+      }, nutrients),
+      raw: '{}', text: '{}', provider: 'mock', model: 'mock',
+    };
+  }
   if (userTurns.length === 1) {
     return {
       turn: normalizeTurn({
