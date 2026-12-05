@@ -1,7 +1,7 @@
 // Offline cache for the app shell. API calls (cross-origin) are never cached.
 // The barcode decoder in vendor/ (~1 MB) is not pre-cached; it is cached on first use.
 // Bump CACHE when any shell file changes so installed copies pick up the update.
-const CACHE = 'food-log-v11';
+const CACHE = 'food-log-v12';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/ai.js', 'js/db.js', 'js/nutrients.js', 'js/stats.js', 'js/pricing.js', 'js/voice.js', 'js/products.js', 'js/scan.js', 'js/cloud.js', 'js/config.js',

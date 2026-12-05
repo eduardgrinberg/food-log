@@ -23,11 +23,12 @@ export function buildSchema(nutrients) {
   return {
     type: 'object',
     additionalProperties: false,
-    required: ['kind', 'message', 'speech', 'questions', 'meal', 'items', 'assumptions'],
+    required: ['kind', 'message', 'speech', 'title', 'questions', 'meal', 'items', 'assumptions'],
     properties: {
       kind: { type: 'string', enum: ['question', 'proposal'] },
       message: { type: 'string' },
       speech: { type: 'string' },
+      title: { type: 'string' },
       questions: {
         type: 'array',
         items: {
@@ -74,7 +75,7 @@ export function systemPrompt({ settings, nutrients, history, dayLog, logDate, no
   const ctx = settings.userContext?.trim() ? `\n\n## About the user (written by them)\n${settings.userContext.trim()}` : '';
   return `You are the nutrition-estimation engine inside a personal food diary app. The user types, in free text, what they ate or drank and how much. You turn that into a list of food items with nutrient estimates, which the user reviews and accepts before anything is logged.
 
-Every reply is exactly one JSON object with these fields: kind, message, speech, questions, meal, items, assumptions.
+Every reply is exactly one JSON object with these fields: kind, message, speech, title, questions, meal, items, assumptions.
 
 ## When to ask and when to propose
 - kind "question": only when an unknown would change the meal's calories by more than about 15%, or when you cannot tell what a main item even is. Ask at most 3 short questions. Give each 2-5 likely answers as options the user can tap; they can also type their own. Leave items empty.
@@ -101,6 +102,7 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 - Check consistency: calories should roughly equal 4 × protein + 4 × (carbs − fiber) + 9 × fat + 7 × alcohol + 2 × fiber.
 - confidence: high for packaged foods with known labels and weighed portions, medium for typical home portions, low for guesses (restaurant food, vague amounts).
 - assumptions: short phrases stating what you assumed (portion size, cooking oil, brand). Empty when nothing was assumed.
+- title: a short name for the whole meal, as a diary heading: 2 to 6 words in the user's language, naming the dish rather than listing every item ("Chicken salad with rice", "Morning coffee", "Shakshuka with bread"). For a question, your best guess so far, or an empty string.
 - meal: one of ${JSON.stringify(settings.meals)}, from the user's words or the time of day; null when unclear.
 - message: one or two short sentences to the user, in the same language they write in. Food names may be in any language; keep the user's language for names.
 - speech: the same reply as it should sound when read aloud by a voice assistant, in the user's language, plain words only (no tables, symbols or abbreviations: say "grams", "calories"). For questions: ask them naturally and mention the options. For a proposal: name each item with its calories, give the total calories and protein, then ask whether to log it or what to change. Keep it under about 40 words.
@@ -210,6 +212,7 @@ export function normalizeTurn(parsed, nutrients) {
     kind: parsed.kind === 'proposal' && items.length ? 'proposal' : 'question',
     message: String(parsed.message || ''),
     speech: String(parsed.speech || ''),
+    title: String(parsed.title || '').replace(/\s+/g, ' ').trim().slice(0, 80),
     questions: (Array.isArray(parsed.questions) ? parsed.questions : []).map(q => ({
       question: String(q.question || ''),
       options: Array.isArray(q.options) ? q.options.map(String) : [],
@@ -284,7 +287,7 @@ export async function mockTurn({ settings, conversation, onUsage }) {
     const salad = { ...z(), calories: 140, protein: 2.5, carbs: 9, fat: 11, fiber: 3, sugar: 5, sodium: 160, sat_fat: 1.6 };
     return {
       turn: normalizeTurn({
-        kind: 'proposal', message: 'From the photo: grilled chicken with a green salad.', speech: 'Grilled chicken, 248 calories, and a green salad with dressing, 140 calories. That is 388 calories. Should I log it?', meal: 'Lunch', questions: [],
+        kind: 'proposal', title: 'Grilled chicken with salad', message: 'From the photo: grilled chicken with a green salad.', speech: 'Grilled chicken, 248 calories, and a green salad with dressing, 140 calories. That is 388 calories. Should I log it?', meal: 'Lunch', questions: [],
         assumptions: ['Chicken breast about 150 g, judged against a 26 cm plate', '1 tbsp olive oil dressing on the salad'],
         items: [
           { name: 'Grilled chicken breast', amount: '1 piece (~150 g)', grams: 150, confidence: 'medium', nutrients: chicken },
@@ -307,7 +310,7 @@ export async function mockTurn({ settings, conversation, onUsage }) {
   const eggs = { ...z(), calories: 156, protein: 12.6, carbs: 1.1, fat: 10.6, fiber: 0, sugar: 1.1, sodium: 140, sat_fat: 3.3, cholesterol: 372 };
   return {
     turn: normalizeTurn({
-      kind: 'proposal', message: 'Here is my estimate.', speech: 'White rice, 325 calories, and two fried eggs, 156 calories. That is 481 calories and 19 grams of protein. Should I log it, or change something?', meal: 'Lunch', questions: [],
+      kind: 'proposal', title: 'Rice with fried eggs', message: 'Here is my estimate.', speech: 'White rice, 325 calories, and two fried eggs, 156 calories. That is 481 calories and 19 grams of protein. Should I log it, or change something?', meal: 'Lunch', questions: [],
       assumptions: ['White rice, cooked', 'Eggs fried in ~0 oil (non-stick)'],
       items: [
         { name: 'White rice, cooked', amount: '1 medium bowl', grams: 250, confidence: 'medium', nutrients: rice },

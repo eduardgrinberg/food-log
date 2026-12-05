@@ -121,3 +121,15 @@ export async function photoForAI(file, maxEdge = 1568) {
   const dataUrl = c.toDataURL('image/jpeg', 0.85);
   return { base64: dataUrl.slice(dataUrl.indexOf(',') + 1), mediaType: 'image/jpeg', width: w, height: hgt };
 }
+
+// A small square thumbnail (centre crop) kept with a logged entry: about 10 KB as JPEG.
+// Returns a data: URL.
+export async function photoThumb(file, size = 200) {
+  const bmp = await createImageBitmap(file);
+  const side = Math.min(bmp.width, bmp.height);
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  c.getContext('2d').drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, size, size);
+  bmp.close?.();
+  return c.toDataURL('image/jpeg', 0.72);
+}

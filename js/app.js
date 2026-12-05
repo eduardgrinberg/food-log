@@ -9,7 +9,7 @@ import {
 } from './nutrients.js';
 import { runTurn, mockTurn, readLabel, mockReadLabel, PROVIDERS } from './ai.js';
 import { lookupOpenFoodFacts, hasNutrition, itemFromProduct, reattachScanned, validBarcode } from './products.js';
-import { startScanner, cameraSupported, photoForAI } from './scan.js';
+import { startScanner, cameraSupported, photoForAI, photoThumb } from './scan.js';
 import { priceFor, costOf, fmtUSD, fmtTokens } from './pricing.js';
 import {
   voiceSupport, createRecognizer, resolveLang, speak, cancelSpeech, unlockSpeech, langForText, voicesFor, voiceCommand,
@@ -19,7 +19,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.9.0';
+const APP_VERSION = '1.10.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -49,7 +49,10 @@ function newChat(overrides = {}) {
     editingId: null,
     editingEntry: null,
     draft: '',
-    photo: null,        // meal photo waiting to be sent: {base64, mediaType, url}
+    photo: null,        // meal photo waiting to be sent: {base64, mediaType, url, thumb}
+    thumb: null,        // thumbnail kept with the entry: the first photo sent in this chat
+    title: '',          // the entry's name: the AI's suggestion, or what the user typed
+    titleEdited: false, // the user typed a name; AI suggestions no longer replace it
     showAll: false,
     usage: { requests: 0, input: 0, output: 0, cost: 0, unpriced: 0, models: [] },
     ...overrides,
@@ -281,6 +284,7 @@ function entryCard(e, tracked) {
       class: 'entry-head', 'aria-expanded': String(open),
       onclick: () => { open ? state.expanded.delete(e.id) : state.expanded.add(e.id); render(); },
     },
+      e.photo ? h('img', { class: 'entry-thumb', src: e.photo, alt: '' }) : null,
       h('div', { class: 'entry-main' },
         h('div', { class: 'entry-title' }, e.title || e.items.map(i => i.name).join(', ')),
         h('div', { class: 'muted small' }, `${time} · ${e.items.length} item${e.items.length === 1 ? '' : 's'}`)),
@@ -312,6 +316,7 @@ function relog(e) {
   state.chat.proposal = proposalFrom(e.items, e.meal, e.assumptions);
   state.chat.sourceText = e.text;
   state.chat.title = e.title;
+  state.chat.thumb = e.photo || null;
   go('add');
 }
 
@@ -320,6 +325,7 @@ function editEntry(e) {
   state.chat.proposal = proposalFrom(e.items, e.meal, e.assumptions);
   state.chat.sourceText = e.text;
   state.chat.title = e.title;
+  state.chat.thumb = e.photo || null;
   go('add');
 }
 
@@ -381,7 +387,7 @@ async function renderAdd() {
     if (recent.length) {
       thread.append(h('div', { class: 'recent' },
         h('h3', null, 'Log again'),
-        recent.map(e => h('button', { class: 'recent-item', onclick: () => { c.proposal = proposalFrom(e.items, e.meal, e.assumptions); c.sourceText = e.text; c.title = e.title; render(); } },
+        recent.map(e => h('button', { class: 'recent-item', onclick: () => { c.proposal = proposalFrom(e.items, e.meal, e.assumptions); c.sourceText = e.text; c.title = e.title; c.thumb = e.photo || null; render(); } },
           h('span', null, e.title || e.items.map(i => i.name).join(', ')),
           h('span', { class: 'muted small' }, `${fmt(sumNutrient(e.items, 'calories').value, 'kcal')} kcal`)))));
     }
@@ -462,9 +468,9 @@ function cameraIcon() {
 async function attachPhoto(file) {
   const c = state.chat;
   try {
-    const img = await photoForAI(file, 1280);
+    const [img, thumb] = await Promise.all([photoForAI(file, 1280), photoThumb(file)]);
     if (state.chat !== c) return;
-    c.photo = { base64: img.base64, mediaType: img.mediaType, url: `data:${img.mediaType};base64,${img.base64}` };
+    c.photo = { base64: img.base64, mediaType: img.mediaType, url: `data:${img.mediaType};base64,${img.base64}`, thumb };
     render();
     setTimeout(() => document.getElementById('composer')?.focus(), 30);
   } catch {
@@ -549,6 +555,8 @@ async function send(textArg) {
     c.proposal.dirty = false;
   }
   c.turns.push({ role: 'user', content, display: text, ...(photo ? { image: photo } : {}) });
+  const hadThumb = c.thumb;
+  if (photo && !c.thumb) c.thumb = photo.thumb;
   c.pending = true; c.error = null; c.answers = {};
   render();
 
@@ -574,6 +582,7 @@ async function send(textArg) {
     if (res.turn.kind === 'proposal') {
       const prevItems = c.proposal ? finalItems(c.proposal) : [];
       c.proposal = proposalFrom(reattachScanned(res.turn.items, prevItems), res.turn.meal || c.proposal?.meal, res.turn.assumptions);
+      if (res.turn.title && !c.titleEdited) c.title = res.turn.title;
       c.source = { provider: res.provider, model: res.model };
     }
   } catch (err) {
@@ -581,6 +590,7 @@ async function send(textArg) {
     c.turns.pop();
     if (c.proposal) c.proposal.dirty = wasDirty;
     if (textArg === undefined) { c.draft = text; c.photo = photo; }
+    c.thumb = hadThumb;
     c.error = humanError(err);
   } finally {
     c.pending = false;
@@ -1120,6 +1130,13 @@ function proposalCard(c) {
     h('div', { class: 'proposal-head' },
       h('h2', null, c.editingId ? 'Entry' : 'Proposed entry'),
       h('label', { class: 'small' }, h('input', { type: 'checkbox', checked: c.showAll, onchange: e => { c.showAll = e.target.checked; render(); } }), ' all nutrients')),
+    h('div', { class: 'entry-name' },
+      c.thumb ? h('img', { class: 'entry-thumb', src: c.thumb, alt: 'Meal photo' }) : null,
+      h('label', null, h('span', { class: 'muted small' }, 'Name'),
+        h('input', {
+          type: 'text', value: c.title || '', placeholder: titleFrom('', finalItems(p)), 'aria-label': 'Entry name', maxlength: 80,
+          oninput: e => { c.title = e.target.value; c.titleEdited = true; },
+        }))),
     h('div', { class: 'table-wrap' }, h('table', { class: 'ntable editable' },
       h('thead', null, h('tr', null, h('th', { class: 'sticky' }, 'Item'), cols.map(n => h('th', null, n.label, h('div', { class: 'unit' }, n.unit))))),
       h('tbody', null, rows, totalsRow))),
@@ -1141,7 +1158,7 @@ async function acceptProposal() {
   const c = state.chat, p = c.proposal;
   const items = finalItems(p);
   const firstUser = c.turns.find(t => t.role === 'user');
-  // A photo sent without words is recorded as "(photo)"; the photo itself is not kept.
+  // A photo sent without words is recorded as "(photo)". Only a small thumbnail is kept.
   const userText = c.turns.filter(t => t.role === 'user').map(t => t.display || (t.image ? '(photo)' : t.content));
   const [hh, mm] = (c.time || '12:00').split(':').map(Number);
   const when = parseDate(c.date); when.setHours(hh, mm, 0, 0);
@@ -1153,13 +1170,14 @@ async function acceptProposal() {
     loggedAt: localTimestamp(when),
     timeZone: timeZone(),
     meal: p.meal,
-    title: firstUser ? (c.title && c.editingId ? c.title : titleFrom(firstUser.display ?? firstUser.content, items)) : (c.title || titleFrom('', items)),
+    title: c.title?.trim() || (firstUser ? titleFrom(firstUser.display ?? firstUser.content, items) : titleFrom('', items)),
     text: prev?.text || c.sourceText || userText.join(' / ') || '',
     conversation: userText.length ? [...(prev?.conversation || []), ...userText] : (prev?.conversation || []),
     items,
     assumptions: p.assumptions || [],
     source: c.source || prev?.source || null,
     ai: mergeAI(prev?.ai, c.usage),
+    ...(c.thumb ? { photo: c.thumb } : {}),
     createdAt: prev?.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
