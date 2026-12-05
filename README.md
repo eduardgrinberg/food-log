@@ -81,10 +81,10 @@ Schema and rules live in `supabase/migrations/`, and auth settings live in `supa
 
 One-time setup of the hosted project:
 
-1. Create a Supabase project. Pick a region near your users, for example Frankfurt.
-2. `supabase login`, then `supabase link --project-ref <ref>`, then `supabase db push` (applies the migrations) and `supabase config push` (auth settings and the email template).
-3. In the dashboard, under Authentication → URL configuration, set the site URL to the app's URL.
-4. Configure **custom SMTP** under Authentication → Emails. Supabase's built-in sender only delivers to members of your Supabase team and is heavily rate-limited, so other people would never get their codes.
+1. Create a Supabase project in a region near your users. Leave "Grant API access to new tables automatically" off; the migrations grant exactly what each table allows.
+2. Run `supabase login` and `supabase link --project-ref <ref>` in a real terminal, because both are interactive. Then run `supabase db push --remote` to apply the migrations.
+3. Configure **custom SMTP** under Authentication → Emails, before the next step. Supabase's built-in sender only delivers to members of your Supabase team, and the free plan refuses custom email templates without your own sender.
+4. Run `supabase config push` to send the auth settings: the site URL, the 6-digit code template, and the required email confirmation.
 5. Put the project URL and its **publishable** (anon) key in `js/config.js`. Both are public by design. Never put the secret or service-role key anywhere in this repo.
 
 Local development: `supabase start` runs the same stack in Docker, with emails caught by Mailpit at http://127.0.0.1:54324. Then point the app at it from the browser console with `localStorage.foodLogCloud = JSON.stringify({ url: 'http://127.0.0.1:54321', key: '<publishable key from supabase start>' })`. The CSP only allows `https:` connections, so tests bypass it for the local http URL.

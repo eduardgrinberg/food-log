@@ -17,6 +17,9 @@ Food Log: a phone-installable PWA for AI-estimated calorie and nutrient logging.
   - API keys are never synced.
   - When syncing, the newest `updated_at` wins, both in `push_records` and in `apply` in `cloud.js`. Keep the two in step.
   - Tests run against `supabase start` (Docker), reading sign-in codes from Mailpit.
+  - Keep `enable_confirmations = true` under `auth.email` in `supabase/config.jsonc`. With it off, anyone could create a password account under someone else's email; that person's later code sign-in would land in the attacker's account.
+  - The hosted project is `foffksvaehnxukinjaoy` (EU, Ireland). Change it with `supabase db push --remote` and `supabase config push`, after `supabase config diff` and a `--dry-run`. Its SMTP settings live only in the dashboard and are not declared in `config.jsonc`; keep it that way, so `config push` leaves them alone.
+  - `supabase link` records the hosted service versions in `supabase/.temp/`. If `supabase start` then fails to pull an image (for example `postgrest:v17.1`), move `supabase/.temp/rest-version` aside while starting the local stack, and put it back afterwards.
 - Changing the AI reply schema (`buildSchema` in `js/ai.js`) changes what every provider must return. Update `normalizeTurn` and `mockTurn` together with it.
 
 ## GitHub account
