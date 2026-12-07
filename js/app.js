@@ -19,7 +19,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.11.0';
+const APP_VERSION = '1.12.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -215,7 +215,7 @@ async function renderDiary() {
     const st = goalStatus(v.value, cal.goal, cal.goalType);
     hero = h('section', { class: 'card hero' },
       h('div', { class: 'hero-row' },
-        h('div', null,
+        h('button', { class: 'tappable', 'aria-label': 'Calories by food', onclick: () => showBreakdown(cal, entries) },
           h('div', { class: 'hero-num' }, fmt(v.value ?? 0, 'kcal'), partialMark(v)),
           h('div', { class: 'muted' }, `kcal eaten${cal.goal ? ` of ${fmt(cal.goal, 'kcal')}` : ''}`)),
         remaining !== null ? h('div', { class: 'hero-side' },
@@ -225,7 +225,7 @@ async function renderDiary() {
       st ? h('div', { class: `status-text ${st}` }, STATUS_TEXT[st]) : null,
       macros.length ? h('div', { class: 'macro-grid' }, macros.map(n => {
         const t = totals[n.id];
-        return h('div', { class: 'macro' },
+        return h('button', { class: 'macro tappable', 'aria-label': `${n.label} by food`, onclick: () => showBreakdown(n, entries) },
           h('div', { class: 'macro-label' }, n.label),
           h('div', { class: 'macro-val' }, fmt(t.value ?? 0, n.unit), partialMark(t), h('span', { class: 'muted' }, n.goal ? ` / ${fmt(n.goal, n.unit)}${n.unit}` : n.unit)),
           progressBar(t.value, n.goal, n.goalType));
@@ -237,7 +237,7 @@ async function renderDiary() {
     h('div', { class: 'nutrient-list' }, others.map(n => {
       const t = totals[n.id];
       const st = goalStatus(t.value, n.goal, n.goalType);
-      return h('div', { class: 'nutrient-row' },
+      return h('button', { class: 'nutrient-row tappable', 'aria-label': `${n.label} by food`, onclick: () => showBreakdown(n, entries) },
         h('div', { class: 'nr-head' },
           h('span', null, n.label),
           h('span', { class: 'nr-val' }, `${fmt(t.value, n.unit)} ${n.unit}`, partialMark(t),
@@ -272,6 +272,42 @@ async function renderDiary() {
     topbar('Diary'),
     nav, hero, otherCard, list,
     h('button', { class: 'fab', 'aria-label': 'Log food', onclick: () => startAdd() }, '+'));
+}
+
+// Which foods made up a day's total of one nutrient. Items with the same name are combined;
+// items with no value for the nutrient are listed separately, never counted as zero.
+function showBreakdown(n, entries) {
+  const groups = new Map();
+  const unknown = [];
+  for (const e of entries) {
+    for (const it of e.items || []) {
+      const v = it.nutrients?.[n.id];
+      if (typeof v !== 'number') { unknown.push(it.name); continue; }
+      const k = it.name.trim().toLowerCase();
+      const g = groups.get(k) || { name: it.name, value: 0, times: 0, grams: 0, meals: new Set() };
+      g.value += v; g.times++; g.grams += it.grams || 0;
+      if (e.meal) g.meals.add(e.meal);
+      groups.set(k, g);
+    }
+  }
+  const rows = [...groups.values()].sort((a, b) => b.value - a.value);
+  const total = rows.reduce((t, g) => t + g.value, 0);
+  const max = rows[0]?.value || 0;
+  const goal = n.goal && n.goalType !== 'none' ? ` · ${goalLabel(n)}` : '';
+  const body = rows.length
+    ? h('div', { class: 'breakdown' }, rows.map(g => h('div', { class: 'bd-row' },
+      h('div', { class: 'bd-main' },
+        h('div', { class: 'bd-name' }, g.name),
+        h('div', { class: 'muted small' }, [g.times > 1 ? `${g.times}×` : null, [...g.meals].join(', ') || null, g.grams ? `${Math.round(g.grams)} g` : null].filter(Boolean).join(' · ')),
+        h('div', { class: 'bd-bar' }, h('div', { style: { width: `${max ? (g.value / max) * 100 : 0}%` } }))),
+      h('div', { class: 'bd-val' }, `${fmt(g.value, n.unit)} ${n.unit}`, h('div', { class: 'muted small' }, total ? `${Math.round((g.value / total) * 100)}%` : '')))))
+    : h('p', { class: 'muted' }, `No food logged this day has a value for ${n.label.toLowerCase()}.`);
+  const missing = unknown.length
+    ? h('p', { class: 'muted small' }, `No value for ${unknown.length === 1 ? '1 item' : `${unknown.length} items`}, so the total may be higher: ${[...new Set(unknown)].join(', ')}.`)
+    : null;
+  infoSheet(`${n.label} by food`, [
+    h('p', { class: 'bd-total' }, h('b', null, `${fmt(total, n.unit)} ${n.unit}`), h('span', { class: 'muted' }, ` · ${prettyDate(state.date)}${goal}`)),
+    body, missing]);
 }
 
 function entryCard(e, tracked) {
@@ -1812,6 +1848,18 @@ function confirmSheet({ title, body, confirmLabel, danger = false, run }) {
   document.body.append(el);
   document.addEventListener('keydown', sheetKeys);
   ok.focus();
+}
+
+// A read-only sheet with a Close button.
+function infoSheet(title, content) {
+  closeSheet();
+  const el = h('div', { class: 'sheet-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, onclick: e => { if (e.target === el) closeSheet(); } });
+  sheet = { el, busy: false };
+  const close = h('button', { class: 'btn small', onclick: closeSheet }, 'Close');
+  el.append(h('div', { class: 'sheet-panel' }, h('div', { class: 'scan-head' }, h('h2', null, title), close), content));
+  document.body.append(el);
+  document.addEventListener('keydown', sheetKeys);
+  close.focus();
 }
 
 async function localCounts() {

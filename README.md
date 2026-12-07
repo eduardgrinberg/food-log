@@ -22,6 +22,7 @@ The browser can evict storage for sites that aren't installed. **Install the app
 
 ## Features
 
+- **Diary breakdown**: tap the calories, a macro, or a nutrient row to see which foods that day's total came from, largest first, with each food's share. A food logged more than once is combined; foods with no value for that nutrient are listed separately.
 - **Log**: free-text chat. Each proposal comes with a short meal name from the AI ("Chicken salad with rice"), editable in the **Name** field and used as the diary heading. The model either asks up to 3 questions with tap-to-answer options, or proposes items. Every number in the proposal is editable, each item has a portion multiplier, and you can keep chatting ("the rice was 300 g") to get a revised proposal. Nothing is saved until you press **Accept & log**.
 - **Meal photos**: the camera button in the chat takes a photo or picks one from the library. Add a note if you like ("only half the rice", "fried in butter"), and the AI estimates from the photo and your words. The photo is downscaled to 1280 px and sent with every turn of that chat, about 1,600 input tokens each time on Claude. Only a 200 × 200 thumbnail (about 10 KB) is kept with the entry and shown in the diary; it syncs with the entry. The entry records "(photo)" in place of your words if you sent none.
 - **Voice**: a mic button in the chat for dictation, and a hands-free **Voice** mode on the Log screen.
