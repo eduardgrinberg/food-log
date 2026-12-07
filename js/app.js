@@ -19,7 +19,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.10.0';
+const APP_VERSION = '1.11.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -874,8 +874,9 @@ function setVoicePhase(phase) {
 function makeRecognizer() {
   const v = state.settings.voice;
   return createRecognizer({
-    engine: v.engine, lang: resolveLang(v.lang), key: state.keys.openai, model: v.openaiModel,
-    getStream: getMicStream,
+    // The device engine needs a language; OpenAI gets one only if the user picked one.
+    engine: v.engine, lang: v.engine === 'openai' ? v.lang : resolveLang(v.lang), key: state.keys.openai, model: v.openaiModel,
+    getStream: getMicStream, getPrompt: transcriptionHint,
     onInterim: t => {
       state.voice.interim = t;
       const el = document.getElementById('voice-interim');
@@ -893,6 +894,28 @@ function makeRecognizer() {
       }
     },
   });
+}
+
+// Hint for OpenAI transcription: the words this user tends to say. Food and brand names from
+// the last 60 days, most frequent first (names only, no amounts or nutrients), about 150 words.
+async function transcriptionHint() {
+  const count = new Map();
+  const add = name => {
+    const n = String(name || '').replace(/\s+/g, ' ').trim();
+    if (n.length < 2 || n.length > 40) return;
+    const k = n.toLowerCase();
+    const cur = count.get(k);
+    count.set(k, { name: cur?.name || n, n: (cur?.n || 0) + 1 });
+  };
+  for (const e of await db.entriesBetween(addDays(isoDate(), -60), isoDate())) {
+    for (const it of e.items || []) add(it.name);
+  }
+  for (const p of await db.allProducts()) add([p.brand, p.name].filter(Boolean).join(' '));
+  const words = [...count.values()].sort((a, b) => b.n - a.n).map(x => x.name);
+  let list = '';
+  for (const w of words) { if ((list + w).length > 700) break; list += (list ? ', ' : '') + w; }
+  return 'Food diary dictation: what someone ate and drank, with amounts. They may switch between languages within one sentence (for example Hebrew, Russian and English); write each word in the language and script it was spoken in.'
+    + (list ? ` Foods and brands they often mention: ${list}.` : '');
 }
 
 // Listen once. In dictation mode the text goes into the box; in voice mode it drives the chat.
@@ -1517,12 +1540,13 @@ function voiceCard() {
       h('option', { value: 'openai', selected: v.engine === 'openai' }, 'OpenAI transcription (uses your OpenAI key)')),
     v.engine === 'device'
       ? 'Your phone’s speech service turns audio into text (Apple on iPhone, Google in Chrome). If it doesn’t work in the installed app, switch to OpenAI.'
-      : `Audio is sent to OpenAI. About $0.003 a minute (unverified); shown in Cost.${state.keys.openai ? '' : ' Add an OpenAI key above (choose ChatGPT as provider, paste the key, then switch back if you like).'}`),
-    v.engine === 'openai' ? field('Transcription model', h('input', {
-      value: v.openaiModel, autocapitalize: 'off', spellcheck: 'false', onchange: e => set({ openaiModel: e.target.value.trim() || 'gpt-4o-mini-transcribe' }, false),
-    }), 'e.g. gpt-4o-mini-transcribe or whisper-1') : null,
+      : `Audio is sent to OpenAI, with the names of foods you logged recently so it spells them right. Handles mixed languages. Shown in Cost.${state.keys.openai ? '' : ' Add an OpenAI key above (choose ChatGPT as provider, paste the key, then switch back if you like).'}`),
+    v.engine === 'openai' ? field('Transcription model', h('select', { onchange: e => set({ openaiModel: e.target.value }, false) },
+      [['gpt-4o-transcribe', 'gpt-4o-transcribe: best (about $0.006 a minute)'], ['gpt-4o-mini-transcribe', 'gpt-4o-mini-transcribe: cheaper (about $0.003 a minute)'], ['whisper-1', 'whisper-1: older']]
+        .concat([v.openaiModel].filter(m => !['gpt-4o-transcribe', 'gpt-4o-mini-transcribe', 'whisper-1'].includes(m)).map(m => [m, m]))
+        .map(([val, label]) => h('option', { value: val, selected: v.openaiModel === val }, label)))) : null,
     field('Language you speak', h('select', { onchange: e => set({ lang: e.target.value, voiceURI: '' }) },
-      h('option', { value: '', selected: !v.lang }, `Phone language (${navigator.language || 'en-US'})`),
+      h('option', { value: '', selected: !v.lang }, v.engine === 'openai' ? 'Detect automatically (mixing languages is fine)' : `Phone language (${navigator.language || 'en-US'})`),
       VOICE_LANGS.map(([code, name]) => h('option', { value: code, selected: v.lang === code }, name)))),
     h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: v.speak, onchange: e => set({ speak: e.target.checked }) }), ' Read the AI’s replies aloud in voice mode'),
     v.speak ? h('div', { class: 'row voice-row' },

@@ -62,8 +62,11 @@ class DeviceRecognizer {
 
 class OpenAIRecognizer {
   // stream: a MediaStream kept open for the voice session, so the permission prompt appears once.
-  constructor({ lang, key, model, getStream, onInterim, onLevel, onUsage }) {
-    Object.assign(this, { lang, key, model, getStream, onInterim, onLevel, onUsage });
+  // lang: only when the user chose one language; otherwise OpenAI detects it, which is what
+  // lets one sentence mix Hebrew, Russian and English.
+  // getPrompt(): words to expect (recent foods and brands), so names are spelled right.
+  constructor({ lang, key, model, getStream, getPrompt, onInterim, onLevel, onUsage }) {
+    Object.assign(this, { lang, key, model, getStream, getPrompt, onInterim, onLevel, onUsage });
   }
   async start() {
     if (!this.key) throw new VoiceError('OpenAI transcription needs an OpenAI API key (Settings → AI, provider ChatGPT).');
@@ -113,6 +116,9 @@ class OpenAIRecognizer {
     form.append('model', this.model);
     const iso = (this.lang || '').split('-')[0];
     if (iso) form.append('language', iso);
+    let prompt = '';
+    try { prompt = (await this.getPrompt?.()) || ''; } catch { /* transcribe without hints */ }
+    if (prompt && this.model !== 'whisper-1') form.append('prompt', prompt);
     this.onInterim?.('Transcribing…');
     const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
       method: 'POST', headers: { authorization: `Bearer ${this.key}` }, body: form,

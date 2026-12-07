@@ -91,7 +91,7 @@ export function defaultSettings() {
     priceOverrides: {},              // model id -> {in, out} USD per 1M tokens
     voice: {
       engine: 'device',              // device | openai
-      openaiModel: 'gpt-4o-mini-transcribe',
+      openaiModel: 'gpt-4o-transcribe',
       lang: '',                      // BCP-47; '' = the phone's language
       speak: true,                   // read AI replies aloud in voice mode
       handsFree: true,               // start listening again after the AI speaks
@@ -113,6 +113,8 @@ export function normalizeSettings(stored) {
   s.nutrients = { ...d.nutrients, ...(stored.nutrients || {}) };
   s.priceOverrides = stored.priceOverrides && typeof stored.priceOverrides === 'object' ? stored.priceOverrides : {};
   s.voice = { ...d.voice, ...(stored.voice || {}) };
+  // v2: the old default transcription model was the mini one; move it to the better model.
+  if (!s.voice.v) { if (s.voice.openaiModel === 'gpt-4o-mini-transcribe') s.voice.openaiModel = 'gpt-4o-transcribe'; s.voice.v = 2; }
   s.custom = Array.isArray(stored.custom) ? stored.custom : [];
   for (const c of s.custom) if (!s.nutrients[c.id]) s.nutrients[c.id] = { tracked: true, goal: null, goalType: 'none' };
   const known = new Set([...CATALOG.map(n => n.id), ...s.custom.map(c => c.id)]);
