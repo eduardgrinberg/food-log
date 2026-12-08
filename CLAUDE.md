@@ -21,7 +21,9 @@ Food Log: a phone-installable PWA for AI-estimated calorie and nutrient logging.
   - Keep `enable_confirmations = true` under `auth.email` in `supabase/config.jsonc`. With it off, anyone could create a password account under someone else's email; that person's later code sign-in would land in the attacker's account.
   - The hosted project is `foffksvaehnxukinjaoy` (EU, Ireland). Change it with `supabase db push --remote` and `supabase config push`, after `supabase config diff` and a `--dry-run`. Its SMTP settings live only in the dashboard and are not declared in `config.jsonc`; keep it that way, so `config push` leaves them alone.
   - `supabase link` records the hosted service versions in `supabase/.temp/`. If `supabase start` then fails to pull an image (for example `postgrest:v17.1`), move `supabase/.temp/rest-version` aside while starting the local stack, and put it back afterwards.
-- Changing the AI reply schema (`buildSchema` in `js/ai.js`) changes what every provider must return. Update `normalizeTurn` and `mockTurn` together with it.
+- Changing the AI reply schema (`buildSchema` in `js/ai.js`) changes what every provider must return. Update `normalizeTurn` and `mockTurn` together with it. The schema has two modes, `log` and `recipe`; both share the item shape.
+- **Recipes:** recipes work by weight only, never servings. A dish weighs `totalGrams` if the user weighed it, else the sum of its ingredients' grams (`dishGrams`). Values for a recipe item always come from the saved recipe for the item's grams (`resolveRecipes` in `js/recipes.js`), never from the AI's numbers. Entries are snapshots, so editing a recipe must not rewrite entries logged from it.
+- **New synced kinds** need a migration that widens `records_kind_check`, pushed to the hosted project **before** the app that writes them ships: a rejected kind fails the whole push batch, so nothing syncs. Older app versions skip kinds they don't know.
 
 ## GitHub account
 

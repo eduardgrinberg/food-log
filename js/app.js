@@ -8,6 +8,7 @@ import {
   fmt, goalStatus, slugify, MACRO_IDS,
 } from './nutrients.js';
 import { runTurn, mockTurn, readLabel, mockReadLabel, PROVIDERS } from './ai.js';
+import { dishGrams, ingredientGrams, nutrientsFor, recipeItem, recipeLines, resolveRecipes, recipeRef, lastGrams } from './recipes.js';
 import { lookupOpenFoodFacts, hasNutrition, itemFromProduct, reattachScanned, validBarcode } from './products.js';
 import { startScanner, cameraSupported, photoForAI, photoThumb } from './scan.js';
 import { priceFor, costOf, fmtUSD, fmtTokens } from './pricing.js';
@@ -19,7 +20,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.12.0';
+const APP_VERSION = '1.13.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -33,12 +34,24 @@ const state = {
   summary: { preset: '7', from: addDays(isoDate(), -6), to: isoDate(), metric: 'calories' },
   expanded: new Set(),
   settingsTab: null,
+  recipeQuery: '',
+  focusId: null,      // id of an input to focus after the next render
   // Voice: `on` = hands-free conversation mode; phase drives the UI.
   voice: { on: false, phase: 'idle', interim: '', hint: '', rec: null, stream: null, session: 0 },
 };
 
+// Two conversations can be open at once: a meal on the Log screen and a recipe in the recipe
+// editor. state.chat is the one on screen: the recipe on the recipe editor, otherwise the meal.
+const chats = { log: null, recipe: null };
+const isChatView = v => v === 'add' || v === 'recipe';
+Object.defineProperty(state, 'chat', {
+  get: () => chats[state.view === 'recipe' ? 'recipe' : 'log'],
+  set: c => { chats[state.view === 'recipe' ? 'recipe' : 'log'] = c; },
+});
+
 function newChat(overrides = {}) {
   return {
+    mode: 'log',        // 'log': a meal to log; 'recipe': a recipe to save
     turns: [],          // [{role, content, raw?, provider?, turn?}]
     pending: false,
     error: null,
@@ -153,32 +166,38 @@ async function recordUsage(u, purpose) {
 
 // ---------------------------------------------------------------- routing
 
-const VIEWS = { diary: renderDiary, add: renderAdd, summary: renderSummary, settings: renderSettings };
+const VIEWS = { diary: renderDiary, add: renderAdd, recipes: renderRecipes, recipe: renderAdd, summary: renderSummary, settings: renderSettings };
 
 function go(view) {
-  if (view !== 'add' && state.voice.on) stopVoice();
+  if (view !== state.view && state.voice.on) stopVoice();
   const hash = view === 'settings' && state.settingsTab ? `#settings/${state.settingsTab}` : `#${view}`;
   if (location.hash !== hash) history.pushState(null, '', hash);
   state.view = view;
   render();
 }
-// Hash routes: #diary, #add, #summary, #settings[/goals|ai|cost|data]
+// Hash routes: #diary, #add, #recipes, #recipe, #summary, #settings[/goals|ai|cost|data]
 function applyHash() {
   const [v, sub] = location.hash.slice(1).split('/');
   state.view = VIEWS[v] ? v : 'diary';
   if (v === 'settings' && sub) state.settingsTab = sub;
 }
-window.addEventListener('popstate', () => { closeScanner(); closeSheet(); applyHash(); if (state.view !== 'add' && state.voice.on) stopVoice(); render(); });
+window.addEventListener('popstate', () => { const was = state.view; closeScanner(); closeSheet(); applyHash(); if (state.view !== was && state.voice.on) stopVoice(); render(); });
 
 let renderSeq = 0;
 async function render() {
   const seq = ++renderSeq;
-  document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
+  const tab = state.view === 'recipe' ? 'recipes' : state.view;
+  document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.view === tab));
   const node = await VIEWS[state.view]();
   if (seq !== renderSeq) return; // a newer render started meanwhile
   const main = document.getElementById('main');
   main.replaceChildren(node);
-  if (state.view === 'add') scrollChatToEnd();
+  if (isChatView(state.view)) scrollChatToEnd();
+  if (state.focusId) {
+    const el = document.getElementById(state.focusId);
+    state.focusId = null;
+    if (el) { el.focus(); el.select?.(); }
+  }
 }
 
 function topbar(title, ...right) {
@@ -385,36 +404,46 @@ function proposalFrom(items, meal, assumptions) {
 function finalItems(p) {
   return p.items.map(({ base, factor }) => {
     const it = factor === 1 ? structuredClone(base) : scaleItem(base, factor);
-    if (factor !== 1) it.amount = `${it.amount} ×${factor}`;
+    if (it.source === 'recipe' && it.grams > 0) it.amount = `${Math.round(it.grams)} g`;
+    else if (factor !== 1) it.amount = `${it.amount} ×${factor}`;
     return it;
   });
 }
 
 async function renderAdd() {
-  if (!state.chat) state.chat = newChat();
+  if (!state.chat) state.chat = newChat(state.view === 'recipe' ? { mode: 'recipe' } : {});
   const c = state.chat;
-  const recent = !c.turns.length && !c.proposal ? await recentEntries() : [];
+  const isRecipe = c.mode === 'recipe';
+  const fresh = !c.turns.length && !c.proposal;
+  const recent = fresh && !isRecipe ? await recentEntries() : [];
+  const recipes = fresh && !isRecipe ? await quickRecipes() : [];
 
   const vs = state.voice;
-  const head = topbar(c.editingId ? 'Edit entry' : 'Log food',
+  const head = topbar(isRecipe ? (c.editingId ? 'Edit recipe' : 'New recipe') : c.editingId ? 'Edit entry' : 'Log food',
     h('button', { class: `btn small ${vs.on ? 'primary' : ''} voice-toggle`, 'aria-pressed': String(vs.on), onclick: toggleVoice }, micIcon(), vs.on ? ' Voice on' : ' Voice'),
     c.editingId
       ? h('button', {
         class: 'btn small', onclick: () => {
-          if ((c.turns.length || c.proposal?.dirty) && !confirm('Discard your changes to this entry?')) return;
+          if ((c.turns.length || c.proposal?.dirty) && !confirm(`Discard your changes to this ${isRecipe ? 'recipe' : 'entry'}?`)) return;
           if (vs.on) stopVoice();
-          state.chat = newChat(); go('diary');
+          state.chat = newChat({ mode: c.mode }); go(isRecipe ? 'recipes' : 'diary');
         },
       }, 'Cancel')
       : (c.turns.length || c.proposal || c.draft || c.photo) ? h('button', { class: 'btn small clear-chat', 'aria-label': 'Clear chat', onclick: clearChat }, trashIcon(), ' Clear') : null);
 
-  const when = h('div', { class: 'when' },
+  const when = isRecipe ? null : h('div', { class: 'when' },
     h('label', null, 'Date ', h('input', { type: 'date', value: c.date, onchange: e => { c.date = e.target.value || c.date; } })),
     h('label', null, 'Time ', h('input', { type: 'time', value: c.time, onchange: e => { c.time = e.target.value || c.time; } })));
 
   const thread = h('div', { class: 'thread', id: 'thread' });
 
-  if (!c.turns.length && !c.proposal) {
+  if (fresh && isRecipe) {
+    thread.append(h('div', { class: 'hint' },
+      h('p', null, 'Describe the recipe in your own words: the ingredients with amounts, and how you cook it. If you weigh the finished dish, say so; otherwise its weight is the sum of the ingredients.'),
+      h('p', { class: 'muted small' }, 'e.g. “Lentil soup: 2 cups red lentils, 1 onion and 2 carrots fried in 3 tbsp olive oil, a can of tomatoes, 1.5 l water. The finished soup weighs 2.1 kg.”'),
+      h('p', { class: 'muted small' }, 'You can also paste a recipe from a website, tap ', cameraIcon(), ' to photograph a recipe, or ', barcodeIcon(), ' to scan a packaged ingredient.'),
+      MOCK ? h('p', { class: 'warn-text small' }, 'Mock mode: answers are canned, no AI is called.') : null));
+  } else if (fresh) {
     thread.append(h('div', { class: 'hint' },
       h('p', null, 'Describe what you ate or drank, in your own words. Amounts help, but rough is fine.'),
       h('p', { class: 'muted small' }, 'e.g. “2 eggs fried in a tsp of olive oil, a slice of sourdough with 20 g butter, black coffee”'),
@@ -426,6 +455,13 @@ async function renderAdd() {
         recent.map(e => h('button', { class: 'recent-item', onclick: () => { c.proposal = proposalFrom(e.items, e.meal, e.assumptions); c.sourceText = e.text; c.title = e.title; c.thumb = e.photo || null; render(); } },
           h('span', null, e.title || e.items.map(i => i.name).join(', ')),
           h('span', { class: 'muted small' }, `${fmt(sumNutrient(e.items, 'calories').value, 'kcal')} kcal`)))));
+    }
+    if (recipes.length) {
+      thread.append(h('div', { class: 'recent' },
+        h('h3', null, 'Your recipes'),
+        recipes.map(r => h('button', { class: 'recent-item', onclick: () => logRecipe(r) },
+          h('span', null, r.name),
+          h('span', { class: 'muted small' }, `${fmt(nutrientsFor(r, ['calories']).calories, 'kcal')} kcal / 100 g`)))));
     }
   }
 
@@ -439,7 +475,7 @@ async function renderAdd() {
     }
     const turn = t.turn;
     const isLast = i === lastAssistantIdx;
-    const b = h('div', { class: 'bubble ai' }, turn.message || (turn.kind === 'proposal' ? 'Here is my estimate:' : ''));
+    const b = h('div', { class: 'bubble ai' }, turn.message || (turn.kind === 'proposal' ? (isRecipe ? 'Here is the recipe:' : 'Here is my estimate:') : ''));
     if (turn.kind === 'question') {
       b.append(h('div', { class: 'questions' }, turn.questions.map((q, qi) => h('div', { class: 'question' },
         h('div', { class: 'q-text' }, q.question),
@@ -454,7 +490,7 @@ async function renderAdd() {
       }
     } else if (!isLast) {
       const kcal = sumNutrient(turn.items, 'calories').value;
-      b.append(h('div', { class: 'muted small' }, `Proposed ${turn.items.length} items, ${fmt(kcal, 'kcal')} kcal (superseded)`));
+      b.append(h('div', { class: 'muted small' }, `Proposed ${turn.items.length} ${isRecipe ? 'ingredients' : 'items'}, ${fmt(kcal, 'kcal')} kcal${isRecipe ? ' in all' : ''} (superseded)`));
     }
     if (t.cost !== undefined) b.append(h('div', { class: 'cost-note' }, t.cost === null ? 'cost: price not set' : `≈ ${fmtUSD(t.cost)}`));
     thread.append(b);
@@ -466,7 +502,7 @@ async function renderAdd() {
   if (c.proposal) thread.append(proposalCard(c));
 
   const ta = h('textarea', {
-    id: 'composer', rows: 1, placeholder: c.photo ? 'Add a note…' : c.proposal ? 'Add or correct…' : 'What did you eat?',
+    id: 'composer', rows: 1, placeholder: c.photo ? 'Add a note…' : c.proposal ? 'Add or correct…' : isRecipe ? 'Ingredients and amounts…' : 'What did you eat?',
     value: c.draft, disabled: c.pending,
     oninput: e => { c.draft = e.target.value; autoGrow(e.target); },
     onkeydown: e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); } },
@@ -476,10 +512,10 @@ async function renderAdd() {
   const photoInput = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: e => { const f = e.target.files[0]; e.target.value = ''; if (f) attachPhoto(f); } });
   const attachment = c.photo ? h('div', { class: 'attach-row' },
     h('img', { class: 'attach-thumb', src: c.photo.url, alt: 'Meal photo to send' }),
-    h('span', { class: 'muted small' }, 'Photo attached. Add a note or send it as is.'),
+    h('span', { class: 'muted small' }, isRecipe ? 'Photo attached. Say what it is, or send it as is.' : 'Photo attached. Add a note or send it as is.'),
     h('button', { class: 'link small', disabled: c.pending, onclick: () => { c.photo = null; render(); } }, 'Remove')) : null;
   const composer = h('div', { class: `composer ${c.photo ? 'with-photo' : ''}` }, attachment, ta,
-    h('button', { class: 'mic photo-btn', 'aria-label': 'Photograph your meal', disabled: c.pending, onclick: () => photoInput.click() }, cameraIcon()), photoInput,
+    h('button', { class: 'mic photo-btn', 'aria-label': isRecipe ? 'Add a photo' : 'Photograph your meal', disabled: c.pending, onclick: () => photoInput.click() }, cameraIcon()), photoInput,
     h('button', { class: 'mic scan-btn', 'aria-label': 'Scan a barcode', disabled: c.pending, onclick: openScanner }, barcodeIcon()),
     !vs.on ? h('button', {
       class: `mic ${dictating ? 'live' : ''}`, 'aria-label': dictating ? 'Stop dictation' : 'Dictate', disabled: c.pending,
@@ -522,22 +558,34 @@ function trashIcon() {
 // Clear the conversation immediately; Undo restores it for a few seconds.
 function clearChat() {
   const prev = state.chat;
+  const slot = prev.mode === 'recipe' ? 'recipe' : 'log';
   if (state.voice.on) stopVoice();
-  state.chat = newChat({ date: prev.date });
+  state.chat = newChat({ date: prev.date, mode: prev.mode });
   render();
   toast('Chat cleared', '', {
     label: 'Undo',
     fn: () => {
-      const cur = state.chat;
-      if (cur.turns.length || cur.proposal || cur.draft || cur.photo) return; // a new chat was started meanwhile
-      state.chat = prev;
-      if (state.view === 'add') render(); else go('add');
+      const cur = chats[slot];
+      if (cur && (cur.turns.length || cur.proposal || cur.draft || cur.photo)) return; // a new chat was started meanwhile
+      chats[slot] = prev;
+      if (isChatView(state.view)) render(); else go(prev.mode === 'recipe' ? 'recipe' : 'add');
     },
   });
 }
 
 function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`; }
 function scrollChatToEnd() { requestAnimationFrame(() => window.scrollTo({ top: document.body.scrollHeight })); }
+
+// Recipes for one-tap logging: the most recently logged first, then the newest.
+async function quickRecipes() {
+  const used = new Map();
+  for (const e of await db.entriesBetween(addDays(isoDate(), -60), isoDate())) {
+    for (const it of e.items || []) if (it.recipeId && (e.loggedAt || '') > (used.get(it.recipeId) || '')) used.set(it.recipeId, e.loggedAt || '');
+  }
+  return (await db.allRecipes())
+    .sort((a, b) => (used.get(b.id) || '').localeCompare(used.get(a.id) || '') || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+    .slice(0, 6);
+}
 
 async function recentEntries() {
   const from = addDays(isoDate(), -45);
@@ -574,7 +622,8 @@ async function send(textArg) {
   const photo = textArg === undefined ? c.photo : null;
   if ((!text && !photo) || c.pending) return;
   if (textArg === undefined) { c.draft = ''; c.photo = null; }
-  const said = text || 'This is a photo of what I ate.';
+  const recipeMode = c.mode === 'recipe';
+  const said = text || (recipeMode ? 'This is a photo of the recipe.' : 'This is a photo of what I ate.');
 
   // The model only sees text, so tell it about context it can't otherwise see:
   // an entry being edited, or manual edits made to its last proposal.
@@ -582,12 +631,22 @@ async function send(textArg) {
   const wasDirty = !!c.proposal?.dirty;
   if (c.proposal && (c.proposal.dirty || !c.turns.length)) {
     const items = finalItems(c.proposal);
-    const current = items.map(it => ({ name: it.name, amount: it.amount, grams: it.grams, nutrients: compactNutrients(it.nutrients), ...(it.source ? { source: it.source } : {}) }));
+    const current = items.map(it => ({
+      name: it.name, amount: it.amount, grams: it.grams, nutrients: compactNutrients(it.nutrients),
+      ...(it.source ? { source: it.source } : {}),
+      ...(it.recipeId ? { recipe: recipeRef({ id: it.recipeId }) } : {}),
+    }));
     const scanned = items.some(it => it.source);
+    const what = recipeMode ? 'recipe' : 'entry';
     const why = !c.turns.length
-      ? (scanned ? 'Here is the entry so far' : 'Here is an entry I logged before')
-      : (scanned ? 'This is the current version of the entry (I edited it or added scanned products)' : 'I edited your last proposal by hand; this is the current version');
-    content = `${why}:\n${JSON.stringify(current)}\n\n${said}`;
+      ? (recipeMode ? 'Here is my saved recipe' : scanned ? 'Here is the entry so far' : 'Here is an entry I logged before')
+      : (scanned ? `This is the current version of the ${what} (I edited it or added scanned products)` : 'I edited your last proposal by hand; this is the current version');
+    const p = c.proposal;
+    const sum = recipeMode ? ingredientGrams(items) : null;
+    const shape = !recipeMode ? ''
+      : p.totalGrams ? `Finished dish weighed: ${Math.round(p.totalGrams)} g\n`
+      : `Finished dish not weighed${sum ? `; the ingredients add up to ${Math.round(sum)} g` : ''}\n`;
+    content = `${why}:\n${shape}${JSON.stringify(current)}\n\n${said}`;
     c.proposal.dirty = false;
   }
   c.turns.push({ role: 'user', content, display: text, ...(photo ? { image: photo } : {}) });
@@ -600,24 +659,33 @@ async function send(textArg) {
     const history = state.settings.sendHistory
       ? historyLines(await db.entriesBetween(addDays(isoDate(), -60), isoDate()))
       : [];
-    const dayLog = state.settings.sendHistory
+    const dayLog = state.settings.sendHistory && !recipeMode
       ? dayLogLines(await db.entriesBetween(c.date, c.date), c.editingId)
       : [];
-    const logDate = state.settings.sendHistory ? c.date : null;
-    const now = `${new Date().toLocaleString('en-GB', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' })} (${timeZone() || 'local time'}); this entry will be logged on ${c.date} at ${c.time}`;
+    const logDate = state.settings.sendHistory && !recipeMode ? c.date : null;
+    // Saved recipes always go along: the user wrote them for the AI to use. A recipe being
+    // edited is left out, so it cannot become its own ingredient.
+    const savedRecipes = await db.allRecipes();
+    const recipes = recipeLines(savedRecipes, recipeMode ? c.editingId : null);
+    const now = `${new Date().toLocaleString('en-GB', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' })} (${timeZone() || 'local time'})${recipeMode ? '' : `; this entry will be logged on ${c.date} at ${c.time}`}`;
     const conversation = c.turns.map(t => ({ role: t.role, content: t.content, image: t.image, raw: t.raw, provider: t.provider }));
     let turnCost = 0, turnUnpriced = false;
     const onUsage = async u => {
       const cost = await addChatUsage(c, u, 'log');
       if (cost === null) turnUnpriced = true; else turnCost += cost;
     };
+    const mode = c.mode;
     const res = MOCK
-      ? await new Promise(r => setTimeout(() => r(mockTurn({ settings: state.settings, conversation, onUsage })), 700))
-      : await runTurn({ settings: state.settings, keys: state.keys, conversation, history, dayLog, logDate, now, onUsage });
+      ? await new Promise(r => setTimeout(() => r(mockTurn({ settings: state.settings, conversation, onUsage, mode, recipes: savedRecipes.filter(r => r.id !== c.editingId) })), 700))
+      : await runTurn({ settings: state.settings, keys: state.keys, conversation, history, dayLog, logDate, now, recipes, mode, onUsage });
     c.turns.push({ role: 'assistant', content: res.text, raw: res.raw, provider: res.provider, model: res.model, turn: res.turn, cost: turnUnpriced ? null : turnCost });
     if (res.turn.kind === 'proposal') {
-      const prevItems = c.proposal ? finalItems(c.proposal) : [];
-      c.proposal = proposalFrom(reattachScanned(res.turn.items, prevItems), res.turn.meal || c.proposal?.meal, res.turn.assumptions);
+      const prev = c.proposal;
+      const prevItems = prev ? finalItems(prev) : [];
+      const usable = savedRecipes.filter(r => r.id !== c.editingId);
+      const items = resolveRecipes(reattachScanned(res.turn.items, prevItems), usable, prevItems);
+      c.proposal = proposalFrom(items, res.turn.meal || prev?.meal, res.turn.assumptions);
+      if (recipeMode) c.proposal.totalGrams = res.turn.totalGrams ?? prev?.totalGrams ?? null;
       if (res.turn.title && !c.titleEdited) c.title = res.turn.title;
       c.source = { provider: res.provider, model: res.model };
     }
@@ -630,9 +698,9 @@ async function send(textArg) {
     c.error = humanError(err);
   } finally {
     c.pending = false;
-    if (state.view === 'add') render();
+    if (isChatView(state.view)) render();
   }
-  if (state.voice.on && state.chat === c && state.view === 'add') {
+  if (state.voice.on && state.chat === c && isChatView(state.view)) {
     const last = c.turns[c.turns.length - 1];
     if (c.error) say('Sorry, that did not work. ' + (c.error.length < 120 ? c.error : 'Check the message on screen.'));
     else if (last?.role === 'assistant') sayThenListen(speechFor(last.turn));
@@ -754,7 +822,7 @@ function describeInstead(name) {
   closeScanner();
   const c = state.chat || (state.chat = newChat());
   c.draft = `${c.draft ? `${c.draft.trim()} ` : ''}${name}: `;
-  if (state.view !== 'add') go('add'); else render();
+  if (!isChatView(state.view)) go('add'); else render();
   setTimeout(() => { const ta = document.getElementById('composer'); if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } }, 50);
 }
 
@@ -834,7 +902,7 @@ function showProduct(product) {
 
   const add = async () => {
     const amount = Number(amountInput.value);
-    if (!(amount > 0)) { toast('Enter the amount you ate', 'error'); amountInput.focus(); return; }
+    if (!(amount > 0)) { toast(state.view === 'recipe' ? 'Enter the amount used' : 'Enter the amount you ate', 'error'); amountInput.focus(); return; }
     const now = new Date().toISOString();
     const rec = { ...product, name: nameInput.value.trim() || product.name, lastAmount: amount, createdAt: product.createdAt || now, updatedAt: now };
     try { await db.putProduct(rec); } catch { /* saving is a convenience; still log the item */ }
@@ -853,11 +921,11 @@ function showProduct(product) {
       h('div', { class: 'per100' }, shown.map(n => h('div', null, h('b', null, fmt(product.per100[n.id], n.unit)), h('span', { class: 'muted small' }, ` ${n.unit} ${n.label.toLowerCase()}`))))),
     h('p', { class: 'muted small' }, srcText, product.notes ? ` ${product.notes}` : ''),
     h('div', null,
-      h('div', { class: 'amount-row' }, h('label', { class: 'small' }, 'Amount eaten '), amountInput, h('span', null, u)),
+      h('div', { class: 'amount-row' }, h('label', { class: 'small' }, state.view === 'recipe' ? 'Amount used ' : 'Amount eaten '), amountInput, h('span', null, u)),
       h('div', { class: 'chips' }, chips),
       preview),
     h('div', { class: 'btn-col' },
-      h('button', { class: 'btn primary', onclick: add }, 'Add to entry'),
+      h('button', { class: 'btn primary', onclick: add }, state.view === 'recipe' ? 'Add to recipe' : 'Add to entry'),
       product.source === 'label' ? null : labelButton(product.code, product, 'btn ghost', 'Values look wrong? Read the label photo instead')));
   setTimeout(() => amountInput.focus({ preventScroll: true }), 50);
 }
@@ -867,7 +935,7 @@ function addScannedItem(item) {
   if (c.proposal) c.proposal.items.push({ base: item, factor: 1 });
   else c.proposal = proposalFrom([item], null, []);
   c.proposal.dirty = true;
-  if (state.view !== 'add') go('add'); else render();
+  if (!isChatView(state.view)) go('add'); else render();
   toast(`Added ${item.name}`);
 }
 
@@ -904,7 +972,7 @@ function releaseMic() {
 function setVoicePhase(phase) {
   state.voice.phase = phase;
   if (phase !== 'listening') state.voice.interim = '';
-  if (state.view === 'add') render();
+  if (isChatView(state.view)) render();
 }
 
 function makeRecognizer() {
@@ -947,6 +1015,7 @@ async function transcriptionHint() {
     for (const it of e.items || []) add(it.name);
   }
   for (const p of await db.allProducts()) add([p.brand, p.name].filter(Boolean).join(' '));
+  for (const r of await db.allRecipes()) { add(r.name); for (const it of r.items || []) add(it.name); }
   const words = [...count.values()].sort((a, b) => b.n - a.n).map(x => x.name);
   let list = '';
   for (const w of words) { if ((list + w).length > 700) break; list += (list ? ', ' : '') + w; }
@@ -990,7 +1059,7 @@ function voiceFail(err, auto) {
   if (auto && /not-allowed|service-not-allowed/.test(err.code || '')) vs.hint = 'Tap the mic to answer.';
   else vs.hint = err.message || String(err);
   if (!vs.on) toast(vs.hint, 'error');
-  if (state.view === 'add') render();
+  if (isChatView(state.view)) render();
 }
 
 async function handleSpoken(text, dictation) {
@@ -1002,16 +1071,18 @@ async function handleSpoken(text, dictation) {
   }
   const cmd = voiceCommand(text);
   if (cmd === 'cancel') {
-    state.chat = newChat();
+    state.chat = newChat({ mode: c.mode });
     render();
-    sayThenListen('OK, starting over. What did you eat?');
+    sayThenListen(c.mode === 'recipe' ? 'OK, starting over. Tell me the recipe.' : 'OK, starting over. What did you eat?');
     return;
   }
   if (cmd === 'accept' && c.proposal && c.proposal.items.length) {
     const kcal = sumNutrient(finalItems(c.proposal), 'calories').value;
     const v = state.settings.voice;
-    await acceptProposal();   // navigates to the diary, which ends voice mode
-    if (v.speak) speak(`Logged, ${fmt(kcal, 'kcal')} calories.`, { lang: resolveLang(v.lang).startsWith('en') ? resolveLang(v.lang) : 'en-US', voiceURI: v.voiceURI, rate: v.rate });
+    const recipe = c.mode === 'recipe';
+    await acceptProposal();   // navigates away, which ends voice mode
+    if (state.chat === c) return; // not saved (a recipe without a name or a weight)
+    if (v.speak) speak(recipe ? 'Saved.' : `Logged, ${fmt(kcal, 'kcal')} calories.`, { lang: resolveLang(v.lang).startsWith('en') ? resolveLang(v.lang) : 'en-US', voiceURI: v.voiceURI, rate: v.rate });
     return;
   }
   send(text);
@@ -1030,7 +1101,7 @@ async function sayThenListen(text) {
   const vs = state.voice;
   const session = vs.session;
   await say(text);
-  if (vs.on && session === vs.session && state.view === 'add' && state.settings.voice.handsFree && vs.phase === 'idle' && !state.chat.pending) {
+  if (vs.on && session === vs.session && isChatView(state.view) && state.settings.voice.handsFree && vs.phase === 'idle' && !state.chat.pending) {
     listen({ auto: true });
   }
 }
@@ -1050,7 +1121,7 @@ function toggleVoice() {
   const last = [...c.turns].reverse().find(t => t.role === 'assistant');
   const opener = c.proposal
     ? (last?.turn.kind === 'proposal' ? speechFor(last.turn) : 'Should I log this, or change something?')
-    : last ? speechFor(last.turn) : 'What did you eat?';
+    : last ? speechFor(last.turn) : c.mode === 'recipe' ? 'Tell me the recipe: the ingredients and the amounts, and the weight of the finished dish if you weighed it.' : 'What did you eat?';
   render();
   // Start listening from inside this tap too (iOS needs the gesture), unless we speak first.
   if (!state.settings.voice.speak) listen();
@@ -1085,11 +1156,11 @@ function voicePanel(c) {
     h('div', { class: 'voice-text' },
       h('div', { class: 'voice-label' }, label),
       h('div', { id: 'voice-interim', class: 'voice-interim' }, phase === 'listening' ? (vs.interim || '…') : vs.hint),
-      c.proposal && phase !== 'listening' ? h('div', { class: 'muted small' }, 'Say “log it” to save, “cancel” to start over, or say what to change.') : null));
+      c.proposal && phase !== 'listening' ? h('div', { class: 'muted small' }, `Say “${c.mode === 'recipe' ? 'save it' : 'log it'}” to save, “cancel” to start over, or say what to change.`) : null));
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden' && state.voice.on) { stopVoice(); if (state.view === 'add') render(); }
+  if (document.visibilityState === 'hidden' && state.voice.on) { stopVoice(); if (isChatView(state.view)) render(); }
 });
 
 // Record a billed response and add it to the chat's running total. Returns its cost (null if unpriced).
@@ -1116,17 +1187,32 @@ function humanError(err) {
 
 function proposalCard(c) {
   const p = c.proposal;
+  const isRecipe = c.mode === 'recipe';
   const all = allNutrients(state.settings);
   const tracked = all.filter(n => n.tracked);
   const cols = c.showAll ? all : tracked;
   const totalCells = {};
+  const per100Cells = {};
   const rowCells = [];   // rowCells[i][id] = input
+  let weightInput = null, weightNote = null;
 
   const refreshTotals = () => {
     const items = finalItems(p);
+    // Recipe: the dish weighs what the user entered, else what its ingredients add up to.
+    const sumG = isRecipe ? ingredientGrams(items) : null;
+    const dish = isRecipe ? p.totalGrams || sumG : null;
     for (const n of cols) {
       const sum = sumNutrient(items, n.id);
-      totalCells[n.id].textContent = fmt(sum.value, n.unit) + (sum.value !== null && sum.known < sum.total ? '+' : '');
+      const plus = sum.value !== null && sum.known < sum.total ? '+' : '';
+      totalCells[n.id].textContent = fmt(sum.value, n.unit) + plus;
+      if (isRecipe) per100Cells[n.id].textContent = dish ? fmt(sum.value === null ? null : (sum.value * 100) / dish, n.unit) + plus : '–';
+    }
+    if (weightInput) {
+      weightInput.placeholder = sumG ? String(Math.round(sumG)) : 'g';
+      weightNote.textContent = p.totalGrams
+        ? (sumG ? `The ingredients add up to ${Math.round(sumG)} g.` : '')
+        : sumG ? `Not weighed: the sum of the ingredients, ${Math.round(sumG)} g, is used. Weigh the cooked dish to make logging by weight exact.`
+        : 'Enter the weight of the finished dish.';
     }
   };
 
@@ -1148,6 +1234,22 @@ function proposalCard(c) {
       rowCells[i][n.id] = inp;
       return h('td', null, inp);
     });
+    // A recipe portion is set by its weight; other items by a multiplier.
+    const byWeight = row.base.source === 'recipe' && row.base.grams > 0;
+    const gramsInput = byWeight ? h('input', {
+      type: 'number', inputmode: 'decimal', step: 'any', min: '0', class: 'cell-input factor', id: `grams-${i}`,
+      value: String(Math.round(row.base.grams * row.factor)), 'aria-label': `${row.base.name} grams`,
+      oninput: e => {
+        const g = Number(e.target.value);
+        if (!(g > 0)) return;
+        row.factor = g / row.base.grams; p.dirty = true;
+        for (const n of cols) {
+          const v = row.base.nutrients[n.id];
+          rowCells[i][n.id].value = v === null || v === undefined ? '' : String(Math.round(v * row.factor * 100) / 100);
+        }
+        refreshTotals();
+      },
+    }) : null;
     const factorInput = h('input', {
       type: 'number', inputmode: 'decimal', step: '0.25', min: '0', class: 'cell-input factor', value: String(row.factor), 'aria-label': 'Portion multiplier',
       oninput: e => {
@@ -1164,21 +1266,37 @@ function proposalCard(c) {
     });
     const gUnit = row.base.source && /ml$/.test(row.base.amount) ? 'ml' : 'g';
     const grams = h('span', null, row.base.grams ? `${Math.round(row.base.grams * row.factor)} ${gUnit}` : '');
+    const scanned = row.base.source && row.base.source !== 'recipe';
+    const tag = { label: 'label', openfoodfacts: 'Open Food Facts', recipe: 'recipe' }[row.base.source];
     return h('tr', null,
       h('td', { class: 'sticky' },
         h('textarea', { class: 'name-input', rows: 2, value: row.base.name, 'aria-label': 'Item name', oninput: e => { row.base.name = e.target.value.replace(/\n/g, ' '); p.dirty = true; } }),
         h('div', { class: 'muted small item-meta' },
-          h('div', null, row.base.source ? null : [row.base.amount, grams.textContent ? ' · ' : ''], grams),
-          row.base.source ? h('div', null, h('span', { class: 'src-tag' }, row.base.source === 'label' ? 'label' : 'Open Food Facts'))
+          byWeight ? null : h('div', null, scanned ? null : [row.base.amount, grams.textContent ? ' · ' : ''], grams),
+          tag ? h('div', null, h('span', { class: 'src-tag' }, tag))
             : row.base.confidence && row.base.confidence !== 'high' ? h('div', { class: `conf ${row.base.confidence}` }, `${row.base.confidence} confidence`) : null),
         h('div', { class: 'item-tools' },
-          h('label', { class: 'small muted' }, '× ', factorInput),
+          byWeight ? h('label', { class: 'small muted' }, gramsInput, ' g') : h('label', { class: 'small muted' }, '× ', factorInput),
           h('button', { class: 'link danger small', onclick: () => { p.items.splice(i, 1); p.dirty = true; render(); } }, 'remove'))),
       cells);
   });
 
-  const totalsRow = h('tr', { class: 'totals' }, h('td', { class: 'sticky' }, 'Total'),
+  const totalsRow = h('tr', { class: 'totals' }, h('td', { class: 'sticky' }, isRecipe ? 'Whole dish' : 'Total'),
     cols.map(n => { const td = h('td', null); totalCells[n.id] = td; return td; }));
+  const per100Row = isRecipe ? h('tr', { class: 'totals per-100' }, h('td', { class: 'sticky' }, 'Per 100 g'),
+    cols.map(n => { const td = h('td', null); per100Cells[n.id] = td; return td; })) : null;
+
+  // Recipe: the weight of the finished dish. Empty means the sum of the ingredients.
+  if (isRecipe) {
+    weightInput = h('input', {
+      type: 'number', inputmode: 'decimal', step: 'any', min: '0', value: p.totalGrams ? String(Math.round(p.totalGrams)) : '', 'aria-label': 'Weight of the finished dish in grams', id: 'recipe-weight',
+      oninput: e => { const v = Number(e.target.value); p.totalGrams = v > 0 ? v : null; p.dirty = true; refreshTotals(); },
+    });
+    weightNote = h('span', { class: 'muted small' });
+  }
+  const recipeFields = isRecipe ? h('div', { class: 'recipe-fields' },
+    h('label', null, h('span', { class: 'muted small' }, 'Finished dish weighs'), h('span', { class: 'weight-row' }, weightInput, ' g')),
+    weightNote) : null;
   refreshTotals();
 
   const mealSelect = h('select', { onchange: e => { p.meal = e.target.value || null; } },
@@ -1187,33 +1305,42 @@ function proposalCard(c) {
 
   return h('section', { class: 'card proposal' },
     h('div', { class: 'proposal-head' },
-      h('h2', null, c.editingId ? 'Entry' : 'Proposed entry'),
+      h('h2', null, isRecipe ? 'Recipe' : c.editingId ? 'Entry' : 'Proposed entry'),
       h('label', { class: 'small' }, h('input', { type: 'checkbox', checked: c.showAll, onchange: e => { c.showAll = e.target.checked; render(); } }), ' all nutrients')),
     h('div', { class: 'entry-name' },
       c.thumb ? h('img', { class: 'entry-thumb', src: c.thumb, alt: 'Meal photo' }) : null,
-      h('label', null, h('span', { class: 'muted small' }, 'Name'),
+      h('label', null, h('span', { class: 'muted small' }, isRecipe ? 'Recipe name' : 'Name'),
         h('input', {
-          type: 'text', value: c.title || '', placeholder: titleFrom('', finalItems(p)), 'aria-label': 'Entry name', maxlength: 80,
+          type: 'text', value: c.title || '', placeholder: isRecipe ? 'e.g. Lentil soup' : titleFrom('', finalItems(p)), 'aria-label': isRecipe ? 'Recipe name' : 'Entry name', maxlength: 80, id: 'entry-title',
           oninput: e => { c.title = e.target.value; c.titleEdited = true; },
         }))),
     h('div', { class: 'table-wrap' }, h('table', { class: 'ntable editable' },
-      h('thead', null, h('tr', null, h('th', { class: 'sticky' }, 'Item'), cols.map(n => h('th', null, n.label, h('div', { class: 'unit' }, n.unit))))),
-      h('tbody', null, rows, totalsRow))),
+      h('thead', null, h('tr', null, h('th', { class: 'sticky' }, isRecipe ? 'Ingredient' : 'Item'), cols.map(n => h('th', null, n.label, h('div', { class: 'unit' }, n.unit))))),
+      h('tbody', null, rows, totalsRow, per100Row))),
+    recipeFields,
     p.assumptions?.length ? h('details', { class: 'assumptions-box' },
       h('summary', null, `Assumptions (${p.assumptions.length})`),
       h('ul', null, p.assumptions.map(a => h('li', null, a)))) : null,
-    h('p', { class: 'muted small' }, p.items.every(r => r.base.source)
-      ? 'Values come from the product labels. Tap any number to correct it; “+” on a total means some items had no value for that nutrient.'
-      : p.items.some(r => r.base.source)
-        ? 'Tagged items come from product labels; the rest are AI estimates. Tap any number to correct it; “+” on a total means some items had no value for that nutrient.'
-        : 'Values are AI estimates. Tap any number to correct it; “+” on a total means some items had no value for that nutrient.'),
-    c.usage.requests ? h('p', { class: 'muted small' }, `AI cost of this entry so far: ${chatCostText(c.usage)} (${c.usage.requests} request${c.usage.requests === 1 ? '' : 's'})`) : null,
+    isRecipe ? h('p', { class: 'muted small' }, 'Amounts and values are for the whole dish. Tap any number to correct it. Saving does not log anything; log it by weight from Recipes, or name it when you log food: “300 g of my lentil soup”.')
+    : h('p', { class: 'muted small' }, `${sourceNote(p.items)} Tap any number to correct it; “+” on a total means some items had no value for that nutrient.`),
+    c.usage.requests ? h('p', { class: 'muted small' }, `AI cost of this ${isRecipe ? 'recipe' : 'entry'} so far: ${chatCostText(c.usage)} (${c.usage.requests} request${c.usage.requests === 1 ? '' : 's'})`) : null,
     h('div', { class: 'proposal-actions' },
-      h('label', null, 'Meal ', mealSelect),
-      h('button', { class: 'btn primary', disabled: !p.items.length || c.pending, onclick: () => acceptProposal() }, c.editingId ? 'Save changes' : 'Accept & log')));
+      isRecipe ? null : h('label', null, 'Meal ', mealSelect),
+      h('button', { class: 'btn primary', disabled: !p.items.length || c.pending, onclick: () => acceptProposal() },
+        isRecipe ? (c.editingId ? 'Save changes' : 'Save recipe') : c.editingId ? 'Save changes' : 'Accept & log')));
+}
+
+// Where a proposal's values come from: AI estimates, product labels, saved recipes.
+function sourceNote(rows) {
+  const srcs = new Set(rows.map(r => r.base.source).filter(Boolean));
+  if (!srcs.size) return 'Values are AI estimates.';
+  const labels = srcs.has('label') || srcs.has('openfoodfacts');
+  const from = labels && srcs.has('recipe') ? 'product labels and your recipes' : labels ? 'product labels' : 'your recipes';
+  return rows.every(r => r.base.source) ? `Values come from ${from}.` : `Tagged items come from ${from}; the rest are AI estimates.`;
 }
 
 async function acceptProposal() {
+  if (state.chat.mode === 'recipe') return saveRecipe();
   const c = state.chat, p = c.proposal;
   const items = finalItems(p);
   const firstUser = c.turns.find(t => t.role === 'user');
@@ -1245,6 +1372,158 @@ async function acceptProposal() {
   state.chat = newChat();
   toast(c.editingId ? 'Saved' : `Logged ${fmt(sumNutrient(items, 'calories').value, 'kcal')} kcal`);
   go('diary');
+}
+
+// ---------------------------------------------------------------- Recipes
+
+const newId = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
+
+async function saveRecipe() {
+  const c = state.chat, p = c.proposal;
+  const name = c.title?.trim();
+  if (!name) { toast('Give the recipe a name', 'error'); document.getElementById('entry-title')?.focus(); return; }
+  if (!(p.totalGrams > 0) && !ingredientGrams(finalItems(p))) { toast('How much does the finished dish weigh?', 'error'); document.getElementById('recipe-weight')?.focus(); return; }
+  const prev = c.editingEntry;
+  const userText = c.turns.filter(t => t.role === 'user').map(t => t.display || (t.image ? '(photo)' : t.content));
+  const now = new Date().toISOString();
+  const recipe = {
+    id: c.editingId || newId(),
+    name,
+    totalGrams: p.totalGrams || null, // null: the sum of the ingredients
+    items: finalItems(p),
+    assumptions: p.assumptions || [],
+    text: prev?.text || userText.join(' / ') || '',
+    conversation: userText.length ? [...(prev?.conversation || []), ...userText] : (prev?.conversation || []),
+    source: c.source || prev?.source || null,
+    ai: mergeAI(prev?.ai, c.usage),
+    ...(c.thumb ? { photo: c.thumb } : {}),
+    createdAt: prev?.createdAt || now,
+    updatedAt: now,
+  };
+  await db.putRecipe(recipe);
+  chats.recipe = null;
+  state.expanded.add(recipe.id);
+  go('recipes');
+  toast(c.editingId ? 'Recipe saved' : `Saved “${name}”`, '', { label: 'Log it', fn: () => logRecipe(recipe) });
+}
+
+function newRecipe() {
+  if (!chats.recipe || chats.recipe.editingId) chats.recipe = newChat({ mode: 'recipe' });
+  go('recipe');
+}
+
+function editRecipe(r) {
+  const cur = chats.recipe;
+  if (cur && cur.editingId !== r.id && (cur.turns.length || cur.proposal) && !confirm('Discard the recipe you were working on?')) return;
+  const c = newChat({ mode: 'recipe', editingId: r.id, editingEntry: r });
+  c.proposal = proposalFrom(r.items, null, r.assumptions);
+  c.proposal.totalGrams = r.totalGrams || null;
+  c.title = r.name;
+  c.titleEdited = true; // the name is how the user refers to the recipe; the AI must not rename it
+  c.thumb = r.photo || null;
+  chats.recipe = c;
+  go('recipe');
+}
+
+async function deleteRecipe(r) {
+  if (!confirm(`Delete the recipe “${r.name}”? Entries already logged from it keep their values.`)) return;
+  await db.deleteRecipe(r.id);
+  render();
+  toast('Recipe deleted', '', { label: 'Undo', fn: async () => { await db.putRecipe(r); render(); } });
+}
+
+// The weight to log of a recipe by default: what was logged of it last, else a 300 g plate
+// (or the whole dish, if smaller).
+async function defaultGrams(r) {
+  const last = lastGrams(await db.entriesBetween(addDays(isoDate(), -60), isoDate())).get(r.id);
+  return last || Math.round(Math.min(300, dishGrams(r) || 300));
+}
+
+// Put `grams` of a recipe into the meal on the Log screen: a new meal, or the one being put
+// together there. Without a weight, it adds the default and puts the cursor on its weight.
+async function logRecipe(r, grams) {
+  const item = recipeItem(r, grams > 0 ? grams : await defaultGrams(r));
+  let c = chats.log;
+  if (!c || (c.editingId && !c.turns.length && !c.proposal)) c = chats.log = newChat({ date: isoDate() });
+  if (c.proposal) {
+    c.proposal.items.push({ base: item, factor: 1 });
+    c.proposal.dirty = true;
+    toast(`Added ${r.name}`);
+  } else {
+    c.proposal = proposalFrom([item], null, []);
+    if (!c.turns.length) { c.title = r.name; c.thumb = r.photo || null; }
+  }
+  if (!(grams > 0)) state.focusId = `grams-${c.proposal.items.length - 1}`;
+  go('add');
+}
+
+async function renderRecipes() {
+  const all = (await db.allRecipes()).sort((a, b) => a.name.localeCompare(b.name));
+  const tracked = trackedNutrients(state.settings);
+  const draft = chats.recipe && !chats.recipe.editingId && (chats.recipe.turns.length || chats.recipe.proposal) ? chats.recipe : null;
+  const last = lastGrams(await db.entriesBetween(addDays(isoDate(), -60), isoDate()));
+  const cards = all.map(r => recipeCard(r, tracked, last.get(r.id)));
+  // Filter in place, so typing does not re-render the page and lose focus.
+  const search = all.length > 5 ? h('input', {
+    type: 'search', class: 'recipe-search', placeholder: 'Find a recipe', 'aria-label': 'Find a recipe', value: state.recipeQuery,
+    oninput: e => {
+      state.recipeQuery = e.target.value;
+      const q = e.target.value.trim().toLowerCase();
+      all.forEach((r, i) => { cards[i].hidden = !!q && !r.name.toLowerCase().includes(q); });
+    },
+  }) : null;
+  if (search && state.recipeQuery) search.dispatchEvent(new Event('input'));
+  return h('div', { class: 'view recipes' },
+    topbar('Recipes', h('button', { class: 'btn small primary', onclick: newRecipe }, '+ New recipe')),
+    draft ? h('div', { class: 'card draft-note' },
+      h('span', null, `Not saved yet: ${draft.title || 'a new recipe'}`),
+      h('button', { class: 'btn small', onclick: () => go('recipe') }, 'Continue')) : null,
+    all.length
+      ? [search, h('div', { class: 'recipe-list' }, cards)]
+      : h('div', { class: 'empty' },
+        h('p', null, 'Save the dishes you make often.'),
+        h('p', { class: 'muted small' }, 'Describe a recipe once, in your own words, and the AI works out its nutrients. Then log it by weight, or just name it when you log food: “300 g of my lentil soup”.'),
+        h('button', { class: 'btn primary', onclick: newRecipe }, 'New recipe')));
+}
+
+function recipeCard(r, tracked, lastG) {
+  const open = state.expanded.has(r.id);
+  const dish = dishGrams(r);
+  const per100 = nutrientsFor(r, tracked.map(n => n.id));
+  const gramsInput = open ? h('input', {
+    type: 'number', inputmode: 'decimal', step: 'any', min: '0', class: 'log-grams', 'aria-label': `Grams of ${r.name} to log`,
+    value: String(Math.round(lastG || Math.min(300, dish || 300))),
+  }) : null;
+  const logIt = () => {
+    const g = Number(gramsInput.value);
+    if (!(g > 0)) { toast('Enter the weight you ate', 'error'); gramsInput.focus(); return; }
+    logRecipe(r, g);
+  };
+  return h('article', { class: 'entry recipe' },
+    h('button', {
+      class: 'entry-head', 'aria-expanded': String(open),
+      onclick: () => { open ? state.expanded.delete(r.id) : state.expanded.add(r.id); render(); },
+    },
+      r.photo ? h('img', { class: 'entry-thumb', src: r.photo, alt: '' }) : null,
+      h('div', { class: 'entry-main' },
+        h('div', { class: 'entry-title' }, r.name),
+        h('div', { class: 'muted small' }, dish ? `Whole dish ${Math.round(dish).toLocaleString()} g${r.totalGrams > 0 ? '' : ' (sum of ingredients)'}` : 'No weight')),
+      h('div', { class: 'entry-kcal' }, fmt(per100.calories, 'kcal'), h('span', { class: 'muted small' }, ' kcal / 100 g'))),
+    open ? h('div', { class: 'entry-body' },
+      h('div', { class: 'small muted' }, 'Per 100 g'),
+      h('div', { class: 'per100' }, tracked.filter(n => per100[n.id] !== null).map(n =>
+        h('div', null, h('b', null, fmt(per100[n.id], n.unit)), h('span', { class: 'muted small' }, ` ${n.unit} ${n.label.toLowerCase()}`)))),
+      h('div', { class: 'small muted' }, `Ingredients for the whole dish`),
+      h('ul', { class: 'ingredients' }, r.items.map(it => h('li', null,
+        h('span', null, it.name, h('span', { class: 'muted small' }, ` · ${[it.amount, it.grams ? `${Math.round(it.grams)} g` : null].filter(Boolean).join(' · ')}`)),
+        h('span', { class: 'muted small' }, `${fmt(it.nutrients?.calories, 'kcal')} kcal`)))),
+      r.assumptions?.length ? h('ul', { class: 'assumptions' }, r.assumptions.map(a => h('li', null, a))) : null,
+      r.ai?.requests ? h('p', { class: 'muted small' }, `AI cost ${chatCostText(r.ai)} · ${r.ai.models.join(', ')}`) : null,
+      h('div', { class: 'entry-actions' },
+        h('label', { class: 'log-amount' }, gramsInput, ' g'),
+        h('button', { class: 'btn small primary', onclick: logIt }, 'Log'),
+        h('button', { class: 'btn small', onclick: () => editRecipe(r) }, 'Edit'),
+        h('button', { class: 'btn small danger', onclick: () => deleteRecipe(r) }, 'Delete'))) : null);
 }
 
 function chatCostText(u) {
@@ -1801,7 +2080,7 @@ async function runSync({ quiet = false } = {}) {
     const r = await syncNow();
     if (r.changed.has('settings')) state.settings = normalizeSettings(await db.get('settings'));
     // Re-render views that show synced data; never the Log view, which would reset typing.
-    if (r.changed.size && state.view !== 'add') render();
+    if (r.changed.size && !isChatView(state.view)) render();
     else if (state.view === 'settings' && state.settingsTab === 'data') render();
     if (!quiet) toast(r.pulled || r.pushed ? `Synced (${r.pushed} up, ${r.pulled} down)` : 'Up to date');
     return r;
@@ -1863,15 +2142,16 @@ function infoSheet(title, content) {
 }
 
 async function localCounts() {
-  const [e, p, u] = await Promise.all([db.allEntries(), db.allProducts(), db.allUsage()]);
-  return { entries: e.length, products: p.length, usage: u.length };
+  const [e, p, u, r] = await Promise.all([db.allEntries(), db.allProducts(), db.allUsage(), db.allRecipes()]);
+  return { entries: e.length, products: p.length, usage: u.length, recipes: r.length };
 }
 const plural = (n, word, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
 
 async function askMoveToCloud() {
   const c = await localCounts();
-  const what = c.entries || c.products
-    ? `Your ${plural(c.entries, 'entry', 'entries')}, ${plural(c.products, 'saved product')} and settings`
+  const parts = [c.entries && plural(c.entries, 'entry', 'entries'), c.recipes && plural(c.recipes, 'recipe'), c.products && plural(c.products, 'saved product')].filter(Boolean);
+  const what = parts.length
+    ? `Your ${parts.join(', ')} and settings`
     : 'Your settings, and everything you log from now on,';
   confirmSheet({
     title: 'Move your data to the cloud?',
@@ -1947,7 +2227,7 @@ async function storageCard() {
   const card = (...kids) => h('section', { class: 'card account' }, h('h2', null, 'Storage'), toggle, kids);
 
   if (!cloud) {
-    return card(h('p', { class: 'muted small' }, 'Your diary, saved products and settings are stored only on this device. Export a backup now and then: a lost or reset phone loses them. Choose Cloud to keep them in an account and use them on several devices.'));
+    return card(h('p', { class: 'muted small' }, 'Your diary, recipes, saved products and settings are stored only on this device. Export a backup now and then: a lost or reset phone loses them. Choose Cloud to keep them in an account and use them on several devices.'));
   }
 
   if (user) {
@@ -2066,6 +2346,7 @@ async function exportJSON() {
     entries: entries.sort((a, b) => (a.loggedAt || '').localeCompare(b.loggedAt || '')),
     usage: (await db.allUsage()).sort((a, b) => (a.at || '').localeCompare(b.at || '')),
     products: (await db.allProducts()).sort((a, b) => a.code.localeCompare(b.code)),
+    recipes: (await db.allRecipes()).sort((a, b) => a.name.localeCompare(b.name)),
   };
   download(`${isoDate()}-food-log-backup.json`, JSON.stringify(payload, null, 1), 'application/json');
 }
@@ -2104,8 +2385,10 @@ async function importJSON(file) {
     for (const e of fresh) await db.putEntry(e);
     for (const u of Array.isArray(data.usage) ? data.usage : []) if (u && u.id && u.date) await db.addUsage(u);
     for (const pr of Array.isArray(data.products) ? data.products : []) if (pr && pr.code && pr.per100) await db.putProduct(pr);
+    for (const r of Array.isArray(data.recipes) ? data.recipes : []) if (r && r.id && r.name && Array.isArray(r.items)) await db.putRecipe(r);
     if (data.settings) { state.settings = normalizeSettings(data.settings); await saveSettings(); }
-    toast(`Imported ${fresh.length} entries`);
+    const nr = Array.isArray(data.recipes) ? data.recipes.length : 0;
+    toast(`Imported ${fresh.length} entries${nr ? ` and ${plural(nr, 'recipe')}` : ''}`);
     render();
   } catch (err) {
     toast(`Import failed: ${err.message}`, 'error');

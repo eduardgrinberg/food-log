@@ -1,5 +1,6 @@
 // AI layer: turns a free-text conversation into either clarifying questions or a
-// proposed list of food items with nutrient estimates.
+// proposed list of food items with nutrient estimates. The same conversation, in recipe
+// mode, turns a described recipe into its ingredients for the whole dish.
 //
 // Every turn the model returns ONE JSON object (enforced with a JSON schema where the
 // provider supports it). The schema is built from the user's nutrient list, so custom
@@ -19,11 +20,19 @@ export const PROVIDERS = {
 // Models that accept server-side refusal fallbacks ("fallbacks": "default").
 const FALLBACK_MODELS = new Set(['claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-fable-5-2']);
 
-export function buildSchema(nutrients) {
+const LOG_FIELDS = ['kind', 'message', 'speech', 'title', 'questions', 'meal', 'items', 'assumptions'];
+const RECIPE_FIELDS = ['kind', 'message', 'speech', 'title', 'questions', 'total_grams', 'items', 'assumptions'];
+const numOrNull = { anyOf: [{ type: 'number' }, { type: 'null' }] };
+
+// mode 'log': a meal to log. mode 'recipe': a recipe to save, with the finished dish's weight in place of the meal.
+export function buildSchema(nutrients, mode = 'log') {
+  const top = mode === 'recipe'
+    ? { total_grams: numOrNull }
+    : { meal: { anyOf: [{ type: 'string' }, { type: 'null' }] } };
   return {
     type: 'object',
     additionalProperties: false,
-    required: ['kind', 'message', 'speech', 'title', 'questions', 'meal', 'items', 'assumptions'],
+    required: mode === 'recipe' ? RECIPE_FIELDS : LOG_FIELDS,
     properties: {
       kind: { type: 'string', enum: ['question', 'proposal'] },
       message: { type: 'string' },
@@ -36,17 +45,19 @@ export function buildSchema(nutrients) {
           properties: { question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } } },
         },
       },
-      meal: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+      ...top,
       items: {
         type: 'array',
         items: {
           type: 'object', additionalProperties: false,
-          required: ['name', 'amount', 'grams', 'confidence', 'nutrients'],
+          required: ['name', 'amount', 'grams', 'confidence', 'recipe', 'nutrients'],
           properties: {
             name: { type: 'string' },
             amount: { type: 'string' },
-            grams: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+            grams: numOrNull,
             confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+            // The handle of a saved recipe this item is a portion of (its weight is in grams).
+            recipe: { anyOf: [{ type: 'string' }, { type: 'null' }] },
             // A list rather than an object of nullable numbers: strict schema modes cap the
             // number of union-typed fields, and absence is a clean way to say "unknown".
             nutrients: {
@@ -64,7 +75,14 @@ export function buildSchema(nutrients) {
   };
 }
 
-export function systemPrompt({ settings, nutrients, history, dayLog, logDate, now }) {
+function recipesBlock(recipes, mode) {
+  if (!recipes?.length) return '';
+  const use = mode === 'recipe' ? 'uses one of these as an ingredient' : 'ate one of these';
+  return `\n\n## The user's saved recipes\nWhen the user ${use} ("300 g of my lentil soup", "a bowl of the lentil soup", "half of the pizza dough"), make it ONE item: set recipe to the recipe's handle (the first field below) and grams to the weight. Use the weight the user gives. If they name a portion instead, estimate its weight: a bowl or a plate of the dish, or a fraction of the whole dish from its weight below. Use the recipe's name as the item name and "N g" as the amount, and still fill nutrients with your best estimate: the app replaces them with the recipe's exact values for that weight. For every other item, set recipe to null. Ask only if it is unclear which recipe they mean.\nFormat: handle | name | weight of the whole dish | per 100 g kcal, protein g, carbs g, fat g.\n${recipes.join('\n')}`;
+}
+
+export function systemPrompt({ settings, nutrients, history, dayLog, logDate, now, recipes, mode = 'log' }) {
+  if (mode === 'recipe') return recipePrompt({ settings, nutrients, history, now, recipes });
   const nutrientLines = nutrients.map(n => `- ${n.id}: ${n.label}, ${n.unit}${n.hint ? ` (${n.hint})` : ''}`).join('\n');
   const historyBlock = history?.length
     ? `\n\n## Foods this user logged recently\nReuse these values when the user refers to the same food ("my usual shake", a brand they logged before), scaled to the amount. Format: name | amount | kcal, protein g, carbs g, fat g.\n${history.join('\n')}`
@@ -84,6 +102,7 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 - kind "proposal": the full list of items, with questions empty.
 - If the user corrects or adds something after a proposal, reply with a complete revised proposal (every item, not only the changed one).
 - Items the user shows you with a "source" field ("label" or "openfoodfacts") come from the product's own nutrition label. Copy them into every proposal with the same name and values; change only the amount (scaling every value) if the user says they ate a different amount.
+- Items with source "recipe" are portions of one of the user's saved recipes. Copy them into every proposal with the same name, recipe and grams; change grams only if the user says they ate a different amount.
 - If the message is not about food or drink, reply with kind "question" asking what they consumed.
 
 ## Photos of a meal
@@ -101,6 +120,7 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 - Base values on standard composition data (USDA FoodData Central, national food tables) or the product label when a brand is named and you know it. Account for cooking method and added fat.
 - Check consistency: calories should roughly equal 4 × protein + 4 × (carbs − fiber) + 9 × fat + 7 × alcohol + 2 × fiber.
 - confidence: high for packaged foods with known labels and weighed portions, medium for typical home portions, low for guesses (restaurant food, vague amounts).
+- recipe: null, unless the item is one of the user's saved recipes (listed at the end, if they have any).
 - assumptions: short phrases stating what you assumed (portion size, cooking oil, brand). Empty when nothing was assumed.
 - title: a short name for the whole meal, as a diary heading: 2 to 6 words in the user's language, naming the dish rather than listing every item ("Chicken salad with rice", "Morning coffee", "Shakshuka with bread"). For a question, your best guess so far, or an empty string.
 - meal: one of ${JSON.stringify(settings.meals)}, from the user's words or the time of day; null when unclear.
@@ -110,7 +130,49 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 ## Nutrients to estimate (ids and units)
 ${nutrientLines}
 
-Current local date and time for the user: ${now}.${ctx}${dayBlock}${historyBlock}`;
+Current local date and time for the user: ${now}.${ctx}${dayBlock}${historyBlock}${recipesBlock(recipes, 'log')}`;
+}
+
+function recipePrompt({ settings, nutrients, history, now, recipes }) {
+  const nutrientLines = nutrients.map(n => `- ${n.id}: ${n.label}, ${n.unit}${n.hint ? ` (${n.hint})` : ''}`).join('\n');
+  const historyBlock = history?.length
+    ? `\n\n## Foods this user logged recently\nReuse these values for the same ingredients and brands, scaled to the amount. Format: name | amount | kcal, protein g, carbs g, fat g.\n${history.join('\n')}`
+    : '';
+  const ctx = settings.userContext?.trim() ? `\n\n## About the user (written by them)\n${settings.userContext.trim()}` : '';
+  return `You are the recipe-analysis engine inside a personal food diary app. The user describes, in free text, a recipe they make: the ingredients and amounts, and how it is cooked. They may paste a recipe from a website, or send a photo of a recipe or of the finished dish. You turn it into a list of ingredients with nutrient estimates for the WHOLE dish, which the user reviews and saves. Later they log it by weight ("300 g of my lentil soup"), and the app scales the totals by the weight eaten over the weight of the whole dish.
+
+Every reply is exactly one JSON object with these fields: kind, message, speech, title, questions, total_grams, items, assumptions.
+
+## When to ask and when to propose
+- kind "question": only when an unknown would change the recipe's total calories by more than about 15% ("some oil" in a fried dish, "chicken" with no amount), or when you cannot tell what a main ingredient is. Ask at most 3 short questions. Give each 2-5 likely answers as options the user can tap; they can also type their own. Leave items empty.
+- Never ask about servings or portions: the app works by weight.
+- Minor uncertainties (a pinch of salt, which brand of canned tomatoes) are not worth a question: assume something sensible and list it in assumptions.
+- After two rounds of questions, stop asking and propose with your assumptions stated.
+- kind "proposal": every ingredient, with questions empty.
+- If the user corrects or adds something after a proposal, reply with a complete revised proposal (every ingredient, not only the changed one), keeping the values of the ingredients they did not change.
+- Items the user shows you with a "source" field ("label" or "openfoodfacts") come from the product's own nutrition label. Copy them into every proposal with the same name and values; change only the amount (scaling every value) if the user says they used a different amount. Items with source "recipe" are another of their saved recipes used as an ingredient: keep their name, recipe and grams.
+- If the message is not about a recipe or food, reply with kind "question" asking which recipe they want to save.
+
+## How to fill a proposal
+- One item per ingredient, with the amount used in the whole recipe. Salt, spices and herbs used in small amounts can share one item, but keep salt separate when its amount is known, for sodium.
+- name: short and specific, including brand when known. amount: as the recipe says it ("2 cups dry red lentils", "3 tbsp olive oil"). grams: the weight in grams (ml for liquids) of the ingredient as it goes in, usually raw or dry. Give it for every ingredient, including water, stock and other liquids added: the app adds them up to get the weight of the dish.
+- Count only what ends up in the food: oil left in the pan, pasta water poured away, a marinade thrown out and alcohol cooked off are not eaten. Say what you assumed in assumptions.
+- nutrients: a list of {id, value} pairs, one per nutrient listed below, with the amount for the ingredient's whole amount in the recipe (not per 100 g), in exactly the listed unit.
+- Include every nutrient you can reasonably estimate. Leave a nutrient out only when you genuinely cannot estimate it: absence means "unknown". Never write 0 to mean unknown; 0 means the food really contains none.
+- Base values on standard composition data (USDA FoodData Central, national food tables) for the raw or dry form as weighed, or the product label when a brand is named and you know it.
+- Check consistency: calories should roughly equal 4 × protein + 4 × (carbs − fiber) + 9 × fat + 7 × alcohol + 2 × fiber.
+- confidence: high for weighed amounts and known labels, medium for typical measures (cups, spoons, "1 onion"), low for guesses.
+- recipe: null, unless the ingredient is another of the user's saved recipes (listed at the end, if they have any).
+- total_grams: the weight of the finished dish after cooking, only if the user gave it (they weighed it); otherwise null, and the app uses the sum of the ingredients' grams. When cooking changes the weight a lot (baking, roasting, frying, reducing a sauce, simmering off water) and the user did not weigh it, say in assumptions that the weight is the sum of the raw ingredients and that weighing the finished dish makes logging by weight exact.
+- title: the recipe's name: 2 to 6 words in the user's language, as they call it ("Lentil soup", "Grandma's cheesecake"). For a question, your best guess so far, or an empty string.
+- assumptions: short phrases stating what you assumed. Empty when nothing was assumed.
+- message: one or two short sentences to the user, in the same language they write in. Keep the user's language for names.
+- speech: the same reply as it should sound when read aloud, in the user's language, plain words only (say "grams", "calories"). For questions: ask them naturally and mention the options. For a proposal: name the recipe and the calories and protein in the whole dish, then ask whether to save it or what to change. Keep it under about 40 words.
+
+## Nutrients to estimate (ids and units)
+${nutrientLines}
+
+Current local date and time for the user: ${now}.${ctx}${historyBlock}${recipesBlock(recipes, 'recipe')}`;
 }
 
 // ---- Provider calls ----------------------------------------------------------
@@ -205,10 +267,15 @@ async function callOpenAI({ key, baseUrl, model, system, schema, conversation, o
 }
 
 // Normalize whatever came back into the shape the UI expects.
-export function normalizeTurn(parsed, nutrients) {
+export function normalizeTurn(parsed, nutrients, mode = 'log') {
   const ids = nutrients.map(n => n.id);
   const items = Array.isArray(parsed.items) ? parsed.items : [];
+  const pos = v => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
+  const recipe = mode === 'recipe'
+    ? { totalGrams: pos(parsed.total_grams) }
+    : {};
   return {
+    ...recipe,
     kind: parsed.kind === 'proposal' && items.length ? 'proposal' : 'question',
     message: String(parsed.message || ''),
     speech: String(parsed.speech || ''),
@@ -235,6 +302,7 @@ export function normalizeTurn(parsed, nutrients) {
         grams: typeof it.grams === 'number' ? it.grams : null,
         confidence: ['high', 'medium', 'low'].includes(it.confidence) ? it.confidence : 'medium',
         nutrients: nutrientsOut,
+        recipe: typeof it.recipe === 'string' && it.recipe.trim() ? it.recipe.trim() : null,
       };
     }),
   };
@@ -255,10 +323,11 @@ function withImages(conversation, provider) {
 // conversation: [{role:'user'|'assistant', content:string, image?, raw?, provider?}]
 // onUsage({provider, model, input, output, cacheRead, cacheWrite}) is called once per billed
 // response, before the reply is validated, so failed-but-billed calls are still counted.
-export async function runTurn({ settings, keys, conversation, history, dayLog, logDate, now, onUsage }) {
+// mode: 'log' or 'recipe'. recipes: the saved recipes as lines (recipeLines in recipes.js).
+export async function runTurn({ settings, keys, conversation, history, dayLog, logDate, now, recipes, mode = 'log', onUsage }) {
   const nutrients = allNutrients(settings);
-  const schema = buildSchema(nutrients);
-  const system = systemPrompt({ settings, nutrients, history, dayLog, logDate, now });
+  const schema = buildSchema(nutrients, mode);
+  const system = systemPrompt({ settings, nutrients, history, dayLog, logDate, now, recipes, mode });
   const provider = settings.provider;
   const model = settings.models[provider];
   const key = keys[provider];
@@ -270,18 +339,56 @@ export async function runTurn({ settings, keys, conversation, history, dayLog, l
     result = await callAnthropic({ key, model, effort: settings.effort, system, schema, conversation: withImages(conversation, provider), onUsage: report });
   } else {
     const baseUrl = provider === 'openai' ? 'https://api.openai.com/v1' : settings.compatibleBaseUrl;
-    result = await callOpenAI({ key, baseUrl, model, system, schema, conversation: withImages(conversation, provider), onUsage: report });
+    result = await callOpenAI({ key, baseUrl, model, system, schema, conversation: withImages(conversation, provider), onUsage: report, schemaName: mode === 'recipe' ? 'food_log_recipe' : 'food_log_turn' });
   }
-  return { turn: normalizeTurn(result.parsed, nutrients), raw: result.raw, text: result.text, provider, model: result.model || model, usage: result.usage };
+  return { turn: normalizeTurn(result.parsed, nutrients, mode), raw: result.raw, text: result.text, provider, model: result.model || model, usage: result.usage };
 }
 
 // Mock provider for testing the UI without an API key (open the app with ?mock).
-export async function mockTurn({ settings, conversation, onUsage }) {
+// recipes: the saved recipe objects; naming one in a log chat logs a portion of it by weight.
+export async function mockTurn({ settings, conversation, onUsage, mode = 'log', recipes = [] }) {
   const nutrients = allNutrients(settings);
   const first = conversation.filter(t => t.role === 'user').length === 1;
   await onUsage?.({ provider: 'mock', model: settings.models[settings.provider] || 'claude-sonnet-5-5', input: first ? 2600 : 3400, output: first ? 400 : 2300, cacheRead: 0, cacheWrite: 0 });
   const userTurns = conversation.filter(t => t.role === 'user');
   const z = () => Object.fromEntries(nutrients.map(n => [n.id, null]));
+  const mock = (parsed, m = mode) => ({ turn: normalizeTurn(parsed, nutrients, m), raw: '{}', text: '{}', provider: 'mock', model: 'mock' });
+  // The user's own words: the last paragraph (earlier ones may carry the entry so far).
+  const said = (userTurns[userTurns.length - 1]?.content || '').split('\n\n').pop().toLowerCase();
+  if (mode === 'recipe') {
+    if (userTurns.length === 1 && !/oil|tbsp|שמן|масл/.test(said)) {
+      return mock({
+        kind: 'question', title: 'Lentil soup', message: 'Sounds good. One thing first:', speech: 'How much oil do you fry the vegetables in? One, two or three tablespoons?', total_grams: null, items: [], assumptions: [],
+        questions: [{ question: 'How much oil?', options: ['1 tbsp', '2 tbsp', '3 tbsp'] }],
+      });
+    }
+    // A weighed dish: "it weighs 1.8 kg", "1800 g when done"; otherwise the app sums the ingredients.
+    const w = said.match(/(\d+(?:\.\d+)?)\s*(kg|g)\b/);
+    const total = w ? Number(w[1]) * (w[2] === 'kg' ? 1000 : 1) : null;
+    const v = o => ({ ...z(), ...o });
+    return mock({
+      kind: 'proposal', title: 'Lentil soup', message: 'Here is the whole pot.', speech: 'Lentil soup. Should I save it?', questions: [],
+      total_grams: total,
+      assumptions: ['Red lentils weighed dry', 'Oil fully absorbed into the soup'],
+      items: [
+        { name: 'Red lentils, dry', amount: '2 cups', grams: 400, confidence: 'medium', nutrients: v({ calories: 1432, protein: 96, carbs: 252, fat: 8.6, fiber: 44, sugar: 8, sodium: 28, sat_fat: 1.5 }) },
+        { name: 'Olive oil', amount: '3 tbsp', grams: 40, confidence: 'medium', nutrients: v({ calories: 354, protein: 0, carbs: 0, fat: 40, fiber: 0, sugar: 0, sodium: 1, sat_fat: 5.5 }) },
+        { name: 'Onion', amount: '1 large', grams: 150, confidence: 'medium', nutrients: v({ calories: 60, protein: 1.7, carbs: 14, fat: 0.2, fiber: 2.6, sugar: 6.3, sodium: 6 }) },
+        { name: 'Carrots', amount: '2 medium', grams: 120, confidence: 'medium', nutrients: v({ calories: 49, protein: 1.1, carbs: 11.5, fat: 0.3, fiber: 3.4, sugar: 5.7, sodium: 83 }) },
+        { name: 'Salt', amount: '1 tsp', grams: 6, confidence: 'medium', nutrients: v({ calories: 0, protein: 0, carbs: 0, fat: 0, sodium: 2325 }) },
+        { name: 'Water', amount: '1.5 l', grams: 1500, confidence: 'high', nutrients: v({ calories: 0, protein: 0, carbs: 0, fat: 0, sugar: 0, sodium: 0 }) },
+      ],
+    });
+  }
+  const named = recipes.find(r => r.name.toLowerCase().split(/\s+/).some(w => w.length > 3 && said.includes(w)));
+  if (named) {
+    // "300 g of …"; "half …" is half a 300 g bowl; otherwise a 300 g bowl.
+    const g = Number((said.match(/(\d+(?:\.\d+)?)\s*g\b/) || [])[1]) || (/half|חצי|половин/.test(said) ? 150 : 300);
+    return mock({
+      kind: 'proposal', title: named.name, message: `${g} g of your ${named.name}.`, speech: `${named.name}. Should I log it?`, meal: null, questions: [], assumptions: [],
+      items: [{ name: named.name, amount: `${g} g`, grams: g, confidence: 'medium', recipe: String(named.id).slice(0, 8), nutrients: { ...z(), calories: 1 } }],
+    });
+  }
   if (userTurns.length === 1 && userTurns[0].image) {
     const chicken = { ...z(), calories: 248, protein: 46.5, carbs: 0, fat: 5.4, fiber: 0, sugar: 0, sodium: 110, sat_fat: 1.5 };
     const salad = { ...z(), calories: 140, protein: 2.5, carbs: 9, fat: 11, fiber: 3, sugar: 5, sodium: 160, sat_fat: 1.6 };

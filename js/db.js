@@ -3,6 +3,7 @@
 //   kv:       settings, API keys, cloud session and sync state
 //   usage:    one record per billed AI response (token counts), indexed by local date
 //   products: scanned packaged foods, keyed by barcode, with nutrients per 100 g / 100 ml
+//   recipes:  the user's saved recipes: ingredients for the whole dish, and its finished weight
 //   changes:  objects changed locally and not yet pushed to the central database
 //
 // While this device is linked to an account (setTracking(true)), every write to a synced
@@ -11,7 +12,7 @@
 // which do not record changes. API keys are never synced.
 
 const DB_NAME = 'food-log';
-const VERSION = 4;
+const VERSION = 5;
 let dbPromise;
 
 // Synced kinds: which store holds them, which field is their id, and their change time.
@@ -19,6 +20,7 @@ export const KINDS = {
   entry:   { store: 'entries',  key: 'id',   stamp: o => o.updatedAt || o.createdAt },
   product: { store: 'products', key: 'code', stamp: o => o.updatedAt || o.createdAt },
   usage:   { store: 'usage',    key: 'id',   stamp: o => o.at },
+  recipe:  { store: 'recipes',  key: 'id',   stamp: o => o.updatedAt || o.createdAt },
 };
 
 let tracking = false;
@@ -43,6 +45,7 @@ function open() {
         }
         if (!db.objectStoreNames.contains('products')) db.createObjectStore('products', { keyPath: 'code' });
         if (!db.objectStoreNames.contains('changes')) db.createObjectStore('changes', { keyPath: 'key' });
+        if (!db.objectStoreNames.contains('recipes')) db.createObjectStore('recipes', { keyPath: 'id' });
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -101,6 +104,10 @@ export const db = {
   putProduct: p => write('product', s => s.put(p), [p.code]),
   deleteProduct: code => write('product', s => s.delete(code), [code]),
   allProducts: () => run('products', 'readonly', s => s.getAll()),
+  getRecipe: id => run('recipes', 'readonly', s => s.get(id)),
+  putRecipe: r => write('recipe', s => s.put(r), [r.id]),
+  deleteRecipe: id => write('recipe', s => s.delete(id), [id]),
+  allRecipes: () => run('recipes', 'readonly', s => s.getAll()),
   get: key => run('kv', 'readonly', s => s.get(key)),
   set: (key, value) => run('kv', 'readwrite', s => s.put(value, key)),
 
@@ -128,9 +135,9 @@ export const db = {
     t.objectStore('kv').put(settings, 'settings');
     t.objectStore('kv').put(updatedAt, 'settingsUpdatedAt');
   }),
-  // Queue every local entry, product and usage record for upload (first link of a device to
-  // an account). Settings are handled separately: see the first-link check in cloud.js.
-  markAll: () => tx(['entries', 'products', 'usage', 'changes'], 'readwrite', t => {
+  // Queue every local entry, product, recipe and usage record for upload (first link of a
+  // device to an account). Settings are handled separately: see the first-link check in cloud.js.
+  markAll: () => tx([...Object.values(KINDS).map(k => k.store), 'changes'], 'readwrite', t => {
     for (const [kind, { store }] of Object.entries(KINDS)) {
       const req = t.objectStore(store).getAllKeys();
       req.onsuccess = () => { for (const id of req.result) mark(t, kind, id); };
@@ -139,8 +146,8 @@ export const db = {
   markSettings: () => tx(['changes'], 'readwrite', t => mark(t, 'settings', 'settings')),
   // Remove the synced data from this device (signing out with "remove data", or before a
   // different account signs in). API keys stay.
-  wipeSynced: () => tx(['entries', 'products', 'usage', 'changes', 'kv'], 'readwrite', t => {
-    for (const s of ['entries', 'products', 'usage', 'changes']) t.objectStore(s).clear();
+  wipeSynced: () => tx([...Object.values(KINDS).map(k => k.store), 'changes', 'kv'], 'readwrite', t => {
+    for (const s of [...Object.values(KINDS).map(k => k.store), 'changes']) t.objectStore(s).clear();
     t.objectStore('kv').delete('settings');
     t.objectStore('kv').delete('settingsUpdatedAt');
   }),

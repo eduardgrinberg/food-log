@@ -9,14 +9,14 @@ No build step, no dependencies, no server code: plain HTML/CSS/ES modules.
 | What | Where |
 |---|---|
 | App code | static files in this folder, served over HTTPS |
-| Diary entries, settings, scanned products | IndexedDB **on the phone** (`food-log` database) |
+| Diary entries, recipes, settings, scanned products | IndexedDB **on the phone** (`food-log` database) |
 | API keys | IndexedDB on the phone; never exported, sent only to the chosen provider |
 | AI calls | browser → `api.anthropic.com` / `api.openai.com` / your compatible URL, directly |
 | Barcode lookups | browser → `world.openfoodfacts.org`, the barcode number only |
-| Cloud copy (if Storage is Cloud) | the central database (Supabase Postgres): diary, saved products, usage records, settings. Each account can read only its own rows |
+| Cloud copy (if Storage is Cloud) | the central database (Supabase Postgres): diary, recipes, saved products, usage records, settings. Each account can read only its own rows |
 | Shared products | the central database: nutrition values read from label photos, readable by everyone |
 
-What leaves the phone on each AI request: your typed text, the "About you" context from Settings, and (if enabled) everything logged on the entry's day plus names and macros of foods logged in the last 60 days. Meal and label photos go to the same AI provider. Only a small thumbnail of a meal photo is kept with its entry. A barcode lookup sends only the number to Open Food Facts. If you sign in, your diary, saved products, usage records and settings are also kept in the central database. API keys never leave the device. Nothing else goes anywhere.
+What leaves the phone on each AI request: your typed text, the "About you" context from Settings, and (if enabled) everything logged on the entry's day plus names and macros of foods logged in the last 60 days. Your saved recipes always go along, as one line each: name, weight of the whole dish and macros per 100 g. Meal and label photos go to the same AI provider. Only a small thumbnail of a meal photo is kept with its entry. A barcode lookup sends only the number to Open Food Facts. If you sign in, your diary, recipes, saved products, usage records and settings are also kept in the central database. API keys never leave the device. Nothing else goes anywhere.
 
 The browser can evict storage for sites that aren't installed. **Install the app to the home screen** (the app asks for persistent storage) **and export a backup now and then** (Settings → Export backup). Keep backups outside this repo: they contain your diary, and the `.gitignore` excludes them.
 
@@ -24,10 +24,13 @@ The browser can evict storage for sites that aren't installed. **Install the app
 
 - **Diary breakdown**: tap the calories, a macro, or a nutrient row to see which foods that day's total came from, largest first, with each food's share. A food logged more than once is combined; foods with no value for that nutrient are listed separately.
 - **Log**: free-text chat. Each proposal comes with a short meal name from the AI ("Chicken salad with rice"), editable in the **Name** field and used as the diary heading. The model either asks up to 3 questions with tap-to-answer options, or proposes items. Every number in the proposal is editable, each item has a portion multiplier, and you can keep chatting ("the rice was 300 g") to get a revised proposal. Nothing is saved until you press **Accept & log**.
+- **Recipes** (its own tab): describe a recipe in your own words, the same way you log a meal: ingredients and amounts, and how it's cooked. You can paste one from a website or photograph a recipe. The AI asks about anything that would change the total by more than about 15%, then proposes every ingredient, with its weight and values **for the whole dish**. There are no servings: everything works by weight. The dish weighs the sum of its ingredients, unless you enter what the finished dish weighs (worth doing when cooking loses or absorbs water). The card shows the whole dish and per 100 g. Saving logs nothing.
+  - To log it: enter the grams and tap **Log** on the recipe, tap it in the **Your recipes** list on an empty Log screen (it starts at the weight you logged last, else 300 g, with the cursor on the weight), or just name it in the chat ("300 g of my lentil soup", "a bowl of the lentil soup"). The AI points at the recipe (`recipe` in its reply) with a weight, estimating one for a bowl or a fraction of the dish, and the app fills in the recipe's exact values for that weight, so the AI never re-estimates them. The logged item is tagged *recipe*, its amount is its weight, and its weight can be changed in place.
+  - Editing a recipe keeps its name (the AI won't rename it) and doesn't change entries already logged from it: they keep the values they were logged with. A recipe can be an ingredient of another one.
 - **Meal photos**: the camera button in the chat takes a photo or picks one from the library. Add a note if you like ("only half the rice", "fried in butter"), and the AI estimates from the photo and your words. The photo is downscaled to 1280 px and sent with every turn of that chat, about 1,600 input tokens each time on Claude. Only a 200 × 200 thumbnail (about 10 KB) is kept with the entry and shown in the diary; it syncs with the entry. The entry records "(photo)" in place of your words if you sent none.
 - **Voice**: a mic button in the chat for dictation, and a hands-free **Voice** mode on the Log screen.
   - In voice mode the AI's questions and its estimate are read aloud (the model returns a short `speech` summary in your language), and the app listens for your answer.
-  - Say "log it" to save, "cancel" to start over, or anything else to correct. Commands are understood in English, Hebrew, and Russian.
+  - Say "log it" (in the recipe editor, "save it") to save, "cancel" to start over, or anything else to correct. Commands are understood in English, Hebrew, and Russian.
   - Speech-to-text runs either on the device's built-in recognition (free; on iPhone the audio goes to Apple's speech service) or through OpenAI transcription (uses your OpenAI key; audio goes to OpenAI with the names of foods you logged in the last 60 days, so it spells them right; billed per minute and shown in Cost). OpenAI detects the language by itself unless you pick one, so one sentence can mix Hebrew, Russian and English. To get replies on screen only, untick "Read the AI's replies aloud". Text-to-speech uses the phone's built-in voices.
 - **Barcode scanning**: the barcode button next to the mic opens the camera, or you can type the number.
   - Lookup order: your saved products (instant, works offline), then [Open Food Facts](https://world.openfoodfacts.org). If the product is missing or has no nutrition values, photograph the nutrition table and the AI transcribes the per-100 g values from it. Barcodes starting with 2 are store-internal (weighed or in-store packs) and skip the database.
@@ -57,6 +60,7 @@ The browser can evict storage for sites that aren't installed. **Install the app
 - **`null` means unknown** (the model did not estimate it), never zero. Day totals carry `known/total` item counts; the UI marks partial totals with `+`.
 - Averages in Trends count **logged days only**. A day with no entries means "not logged".
 - Each entry stores `date` (local calendar day), `loggedAt` (ISO-8601 with UTC offset), and `timeZone` (IANA).
+- An item logged from a recipe has `source: "recipe"`, `recipeId` and `grams`; its values are the recipe's totals × grams / the dish's weight. The backup's `recipes[]` holds each recipe with its ingredients for the whole dish (`items`) and `totalGrams`: the weighed finished dish, or null, meaning the sum of the ingredients' grams.
 - All values are **AI estimates** from free text, not measurements. Treat them like any vendor estimate: useful for trends, not precise per meal.
 
 ## Run locally
@@ -105,6 +109,7 @@ Local development: `supabase start` runs the same stack in Docker, with emails c
 - `js/cloud.js`: sign-in by email code, session refresh, push/pull sync, and shared products, over plain `fetch` (no Supabase SDK).
 - `js/config.js`: the central database's URL and publishable key. While empty, account features are hidden.
 - `supabase/`: migrations (schema, row-level security, `push_records`, `delete_my_account`), auth config, and the code email template.
+- `js/recipes.js`: the dish weight and values per weight, the item logged for a recipe, the recipe lines sent to the AI, and swapping the AI's recipe references for exact values.
 - `js/products.js`: Open Food Facts lookup and unit conversion (its `_100g` values are grams; this app uses mg/µg per nutrient), product → item scaling, and restoring label values after an AI revision.
 - `js/scan.js`: camera, native `BarcodeDetector` or zxing-wasm decoding, and photo downscaling for label reads.
 - `vendor/zxing-wasm/`: the pinned decoder, with hashes and update steps.

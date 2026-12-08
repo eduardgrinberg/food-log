@@ -394,3 +394,20 @@ details.price .row { margin: 8px 0 4px; }
 .sheet-panel h2 { margin: 4px 0 0; font-size: 19px; }
 .sheet-panel p { margin: 0; line-height: 1.45; }
 .sheet-status:empty { display: none; }
+
+/* Recipes */
+.recipe-fields { display: grid; gap: 4px; margin: 10px 0 4px; }
+.recipe-fields label { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.recipe-fields .weight-row { display: inline-flex; align-items: center; gap: 6px; }
+.recipe-fields input { width: 110px; }
+.entry-actions .log-amount { display: inline-flex; align-items: center; gap: 4px; font-size: 14px; }
+.entry-actions .log-grams { width: 76px; }
+.ntable tr.per-100 td { font-weight: 650; color: var(--accent); }
+.recipe-search { width: 100%; margin: 2px 0 6px; }
+.entry.recipe .per100 { margin: 4px 0 12px; }
+.entry.recipe .per100 > div { background: var(--surface-2); }
+.ingredients { list-style: none; padding: 0; margin: 4px 0 10px; }
+.ingredients li { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.ingredients li:last-child { border-bottom: 0; }
+.ingredients li > span:last-child { flex: none; }
+.draft-note { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
