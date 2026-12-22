@@ -401,19 +401,43 @@ function proposalFrom(items, meal, assumptions) {
   };
 }
 
-// An item given as a plain weight ("150 g") is edited in grams, with 1 g as its unit, not by a
-// multiplier. Recipe portions always are.
-const WEIGHT_AMOUNT = /^\s*\d+(?:[.,]\d+)?\s*(?:g|gr|grams?|г|гр|грамм?|גרם|ג׳?)\.?\s*$/i;
-function byWeight(it) {
-  return it.grams > 0 && (it.source === 'recipe' || WEIGHT_AMOUNT.test(it.amount || ''));
+// An item whose amount is a plain measure ("150 g", "330 ml", "2 tbsp") is edited in that unit, one
+// unit at a time, instead of by a multiplier. kg and litres become g and ml. Recipe portions are
+// always grams. [canonical unit, how many of it one of the matched unit is, the matched unit].
+const UNITS = [
+  ['g', 1, /^(?:g|gr|grams?|г|гр|грамм?|גרם|ג['׳]?)$/i],
+  ['g', 1000, /^(?:kg|kilos?|kilograms?|кг|קילו|ק["״]ג)$/i],
+  ['ml', 1, /^(?:ml|millilit(?:er|re)s?|мл|מ["״]?ל)$/i],
+  ['ml', 10, /^cl$/i],
+  ['ml', 100, /^dl$/i],
+  ['ml', 1000, /^(?:l|lit(?:er|re)s?|л|литр(?:а|ов)?|ליטר(?:ים)?)$/i],
+  ['fl oz', 1, /^(?:fl\.?\s*oz|fluid\s+ounces?)$/i],
+  ['oz', 1, /^(?:oz|ounces?)$/i],
+  ['lb', 1, /^(?:lbs?|pounds?)$/i],
+  ['cup', 1, /^(?:cups?|כוס(?:ות)?|стакан(?:а|ов)?)$/i],
+  ['tbsp', 1, /^(?:tbsp|tbs|tablespoons?|כף|כפות|ст\.?\s*л\.?)$/i],
+  ['tsp', 1, /^(?:tsp|teaspoons?|כפית|כפיות|ч\.?\s*л\.?)$/i],
+];
+
+// { qty, unit } for an item measured in a standard unit, else null.
+function measure(it) {
+  if (it.source === 'recipe' && it.grams > 0) return { qty: it.grams, unit: 'g' };
+  const m = String(it.amount || '').trim().match(/^(\d+\/\d+|\d+(?:[.,]\d+)?)\s*(\S.*?)\.?$/);
+  if (!m) return null;
+  const [a, b] = m[1].split('/');
+  const n = b ? Number(a) / Number(b) : Number(m[1].replace(',', '.'));
+  const u = UNITS.find(([, , re]) => re.test(m[2].trim()));
+  return u && n > 0 ? { qty: n * u[1], unit: u[0] } : null;
 }
 
-const gramsText = g => `${Math.round(g * 10) / 10} g`;
+const roundQty = (q, unit) => { const k = unit === 'g' || unit === 'ml' ? 10 : 100; return Math.round(q * k) / k; };
+const measureText = (q, unit) => { const n = roundQty(q, unit); return `${n} ${unit === 'cup' && n > 1 ? 'cups' : unit}`; };
 
 function finalItems(p) {
   return p.items.map(({ base, factor }) => {
     const it = factor === 1 ? structuredClone(base) : scaleItem(base, factor);
-    if (byWeight(base)) it.amount = gramsText(it.grams);
+    const m = measure(base);
+    if (m) it.amount = measureText(m.qty * factor, m.unit);
     else if (factor !== 1) it.amount = `${it.amount} ×${factor}`;
     return it;
   });
@@ -1243,15 +1267,16 @@ function proposalCard(c) {
       rowCells[i][n.id] = inp;
       return h('td', null, inp);
     });
-    // An item given in grams (recipe portions included) is set by its weight; others by a multiplier.
-    const weighed = byWeight(row.base);
+    // An item measured in a standard unit (recipe portions included) is set in that unit; others by a multiplier.
+    const meas = measure(row.base);
+    const weighed = !!meas;
     const gramsInput = weighed ? h('input', {
       type: 'number', inputmode: 'decimal', step: 'any', min: '0', class: 'cell-input factor', id: `grams-${i}`,
-      value: String(Math.round(row.base.grams * row.factor * 10) / 10), 'aria-label': `${row.base.name} grams`,
+      value: String(roundQty(meas.qty * row.factor, meas.unit)), 'aria-label': `${row.base.name} ${meas.unit}`,
       oninput: e => {
-        const g = Number(e.target.value);
-        if (!(g > 0)) return;
-        row.factor = g / row.base.grams; p.dirty = true;
+        const q = Number(e.target.value);
+        if (!(q > 0)) return;
+        row.factor = q / meas.qty; p.dirty = true;
         for (const n of cols) {
           const v = row.base.nutrients[n.id];
           rowCells[i][n.id].value = v === null || v === undefined ? '' : String(Math.round(v * row.factor * 100) / 100);
@@ -1285,7 +1310,7 @@ function proposalCard(c) {
           tag ? h('div', null, h('span', { class: 'src-tag' }, tag))
             : row.base.confidence && row.base.confidence !== 'high' ? h('div', { class: `conf ${row.base.confidence}` }, `${row.base.confidence} confidence`) : null),
         h('div', { class: 'item-tools' },
-          weighed ? h('label', { class: 'small muted' }, gramsInput, ' g') : h('label', { class: 'small muted' }, '× ', factorInput),
+          weighed ? h('label', { class: 'small muted' }, gramsInput, ` ${meas.unit}`) : h('label', { class: 'small muted' }, '× ', factorInput),
           h('button', { class: 'link danger small', onclick: () => { p.items.splice(i, 1); p.dirty = true; render(); } }, 'remove'))),
       cells);
   });
