@@ -114,7 +114,7 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 
 ## How to fill a proposal
 - One item per distinct food or drink. Split composite dishes into parts only when that makes the estimate better (e.g. cooking oil, sauce, dressing).
-- name: short and specific, including brand when known. amount: the portion in plain words, as the user would say it ("2 large eggs", "1 cup cooked rice"). grams: your estimate of the edible weight in grams (ml for drinks), or null.
+- name: short and specific, including brand when known. amount: the portion in plain words, as the user would say it ("2 large eggs", "1 cup cooked rice"). grams: your estimate of the edible weight in grams (ml for drinks), or null. When the user gives the amount as a weight ("150 g chicken", "chicken 150gr", "0.2 kg"), set amount to exactly that many grams written as "150 g" (digits, a space, "g", nothing else) and grams to the same number: the app then lets them edit the item gram by gram.
 - nutrients: a list of {id, value} pairs, one per nutrient listed below, with the amount for the whole portion as eaten (not per 100 g) in exactly the listed unit.
 - Include every nutrient you can reasonably estimate. Leave a nutrient out only when you genuinely cannot estimate it: absence means "unknown". Never write 0 to mean unknown; 0 means the food really contains none (e.g. cholesterol in olive oil, alcohol in water).
 - Base values on standard composition data (USDA FoodData Central, national food tables) or the product label when a brand is named and you know it. Account for cooking method and added fat.
@@ -155,7 +155,7 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 
 ## How to fill a proposal
 - One item per ingredient, with the amount used in the whole recipe. Salt, spices and herbs used in small amounts can share one item, but keep salt separate when its amount is known, for sodium.
-- name: short and specific, including brand when known. amount: as the recipe says it ("2 cups dry red lentils", "3 tbsp olive oil"). grams: the weight in grams (ml for liquids) of the ingredient as it goes in, usually raw or dry. Give it for every ingredient, including water, stock and other liquids added: the app adds them up to get the weight of the dish.
+- name: short and specific, including brand when known. amount: as the recipe says it ("2 cups dry red lentils", "3 tbsp olive oil"); when it gives a weight ("400 g lentils", "1.2 kg chicken"), write exactly that many grams as "400 g" (digits, a space, "g", nothing else), with grams the same number. grams: the weight in grams (ml for liquids) of the ingredient as it goes in, usually raw or dry. Give it for every ingredient, including water, stock and other liquids added: the app adds them up to get the weight of the dish.
 - Count only what ends up in the food: oil left in the pan, pasta water poured away, a marinade thrown out and alcohol cooked off are not eaten. Say what you assumed in assumptions.
 - nutrients: a list of {id, value} pairs, one per nutrient listed below, with the amount for the ingredient's whole amount in the recipe (not per 100 g), in exactly the listed unit.
 - Include every nutrient you can reasonably estimate. Leave a nutrient out only when you genuinely cannot estimate it: absence means "unknown". Never write 0 to mean unknown; 0 means the food really contains none.
@@ -387,6 +387,16 @@ export async function mockTurn({ settings, conversation, onUsage, mode = 'log', 
     return mock({
       kind: 'proposal', title: named.name, message: `${g} g of your ${named.name}.`, speech: `${named.name}. Should I log it?`, meal: null, questions: [], assumptions: [],
       items: [{ name: named.name, amount: `${g} g`, grams: g, confidence: 'medium', recipe: String(named.id).slice(0, 8), nutrients: { ...z(), calories: 1 } }],
+    });
+  }
+  // A weight in the first message ("150 g chicken breast"): the item's amount is that weight.
+  const weighed = userTurns.length === 1 && !userTurns[0].image && said.match(/(\d+(?:\.\d+)?)\s*g\b/);
+  if (weighed) {
+    const g = Number(weighed[1]), f = g / 100;
+    const per100 = { calories: 165, protein: 31, carbs: 0, fat: 3.6, fiber: 0, sugar: 0, sodium: 74, sat_fat: 1 };
+    return mock({
+      kind: 'proposal', title: 'Chicken breast', message: `${g} g of grilled chicken breast.`, speech: `Grilled chicken breast, ${Math.round(165 * f)} calories. Should I log it?`, meal: null, questions: [], assumptions: ['Grilled, no added oil'],
+      items: [{ name: 'Chicken breast, grilled', amount: `${g} g`, grams: g, confidence: 'high', recipe: null, nutrients: { ...z(), ...Object.fromEntries(Object.entries(per100).map(([k, v]) => [k, v * f])) } }],
     });
   }
   if (userTurns.length === 1 && userTurns[0].image) {

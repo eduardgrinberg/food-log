@@ -20,7 +20,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.13.0';
+const APP_VERSION = '1.14.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -401,10 +401,19 @@ function proposalFrom(items, meal, assumptions) {
   };
 }
 
+// An item given as a plain weight ("150 g") is edited in grams, with 1 g as its unit, not by a
+// multiplier. Recipe portions always are.
+const WEIGHT_AMOUNT = /^\s*\d+(?:[.,]\d+)?\s*(?:g|gr|grams?|г|гр|грамм?|גרם|ג׳?)\.?\s*$/i;
+function byWeight(it) {
+  return it.grams > 0 && (it.source === 'recipe' || WEIGHT_AMOUNT.test(it.amount || ''));
+}
+
+const gramsText = g => `${Math.round(g * 10) / 10} g`;
+
 function finalItems(p) {
   return p.items.map(({ base, factor }) => {
     const it = factor === 1 ? structuredClone(base) : scaleItem(base, factor);
-    if (it.source === 'recipe' && it.grams > 0) it.amount = `${Math.round(it.grams)} g`;
+    if (byWeight(base)) it.amount = gramsText(it.grams);
     else if (factor !== 1) it.amount = `${it.amount} ×${factor}`;
     return it;
   });
@@ -1234,11 +1243,11 @@ function proposalCard(c) {
       rowCells[i][n.id] = inp;
       return h('td', null, inp);
     });
-    // A recipe portion is set by its weight; other items by a multiplier.
-    const byWeight = row.base.source === 'recipe' && row.base.grams > 0;
-    const gramsInput = byWeight ? h('input', {
+    // An item given in grams (recipe portions included) is set by its weight; others by a multiplier.
+    const weighed = byWeight(row.base);
+    const gramsInput = weighed ? h('input', {
       type: 'number', inputmode: 'decimal', step: 'any', min: '0', class: 'cell-input factor', id: `grams-${i}`,
-      value: String(Math.round(row.base.grams * row.factor)), 'aria-label': `${row.base.name} grams`,
+      value: String(Math.round(row.base.grams * row.factor * 10) / 10), 'aria-label': `${row.base.name} grams`,
       oninput: e => {
         const g = Number(e.target.value);
         if (!(g > 0)) return;
@@ -1272,11 +1281,11 @@ function proposalCard(c) {
       h('td', { class: 'sticky' },
         h('textarea', { class: 'name-input', rows: 2, value: row.base.name, 'aria-label': 'Item name', oninput: e => { row.base.name = e.target.value.replace(/\n/g, ' '); p.dirty = true; } }),
         h('div', { class: 'muted small item-meta' },
-          byWeight ? null : h('div', null, scanned ? null : [row.base.amount, grams.textContent ? ' · ' : ''], grams),
+          weighed ? null : h('div', null, scanned ? null : [row.base.amount, grams.textContent ? ' · ' : ''], grams),
           tag ? h('div', null, h('span', { class: 'src-tag' }, tag))
             : row.base.confidence && row.base.confidence !== 'high' ? h('div', { class: `conf ${row.base.confidence}` }, `${row.base.confidence} confidence`) : null),
         h('div', { class: 'item-tools' },
-          byWeight ? h('label', { class: 'small muted' }, gramsInput, ' g') : h('label', { class: 'small muted' }, '× ', factorInput),
+          weighed ? h('label', { class: 'small muted' }, gramsInput, ' g') : h('label', { class: 'small muted' }, '× ', factorInput),
           h('button', { class: 'link danger small', onclick: () => { p.items.splice(i, 1); p.dirty = true; render(); } }, 'remove'))),
       cells);
   });
