@@ -401,9 +401,11 @@ function proposalFrom(items, meal, assumptions) {
   };
 }
 
-// An item whose amount is a plain measure ("150 g", "330 ml", "2 tbsp") is edited in that unit, one
-// unit at a time, instead of by a multiplier. kg and litres become g and ml. Recipe portions are
-// always grams. [canonical unit, how many of it one of the matched unit is, the matched unit].
+// Every item is a quantity of one unit ("2" × "egg", "150" × "g", "1.5" × "tbsp") and is edited one
+// unit at a time. The AI gives quantity and unit; recipe portions are grams; scanned products and
+// entries logged before units existed are read from their amount ("150 g", "2 large eggs"). Standard
+// units are normalized: kg and litres become g and ml. An item with no readable quantity keeps a
+// portion multiplier. [canonical unit, how many of it one of the matched unit is, the matched unit].
 const UNITS = [
   ['g', 1, /^(?:g|gr|grams?|г|гр|грамм?|גרם|ג['׳]?)$/i],
   ['g', 1000, /^(?:kg|kilos?|kilograms?|кг|קילו|ק["״]ג)$/i],
@@ -419,26 +421,42 @@ const UNITS = [
   ['tsp', 1, /^(?:tsp|teaspoons?|כפית|כפיות|ч\.?\s*л\.?)$/i],
 ];
 
-// { qty, unit } for an item measured in a standard unit, else null.
+// A standard unit as { qty, unit, plural }, or a free unit ("large egg") as given.
+function unitMeasure(qty, unit, plural) {
+  const u = UNITS.find(([, , re]) => re.test(unit.replace(/\.$/, '').trim()));
+  return u ? { qty: qty * u[1], unit: u[0], plural: u[0] === 'cup' ? 'cups' : u[0] }
+    : { qty, unit, plural: plural || unit };
+}
+
+// { qty, unit, plural } for the item, else null (it is edited by a multiplier).
 function measure(it) {
-  if (it.source === 'recipe' && it.grams > 0) return { qty: it.grams, unit: 'g' };
-  const m = String(it.amount || '').trim().match(/^(\d+\/\d+|\d+(?:[.,]\d+)?)\s*(\S.*?)\.?$/);
+  if (it.source === 'recipe' && it.grams > 0) return { qty: it.grams, unit: 'g', plural: 'g' };
+  if (it.quantity > 0 && it.unit) return unitMeasure(it.quantity, it.unit, it.unitPlural);
+  const m = String(it.amount || '').trim().match(/^(\d+\/\d+|\d+(?:[.,]\d+)?)\s*(\S.*)$/);
   if (!m) return null;
   const [a, b] = m[1].split('/');
   const n = b ? Number(a) / Number(b) : Number(m[1].replace(',', '.'));
-  const u = UNITS.find(([, , re]) => re.test(m[2].trim()));
-  return u && n > 0 ? { qty: n * u[1], unit: u[0] } : null;
+  if (!(n > 0)) return null;
+  const um = unitMeasure(n, m[2]);
+  // A free unit read from an old amount must be plain words: not "piece (~150 g)" or "g ×1.5".
+  if (!UNITS.some(([u]) => u === um.unit) && /[\d×(~]/.test(m[2])) return null;
+  return um;
 }
 
 const roundQty = (q, unit) => { const k = unit === 'g' || unit === 'ml' ? 10 : 100; return Math.round(q * k) / k; };
-const measureText = (q, unit) => { const n = roundQty(q, unit); return `${n} ${unit === 'cup' && n > 1 ? 'cups' : unit}`; };
+const unitWord = (q, m) => (roundQty(q, m.unit) === 1 ? m.unit : m.plural);
+const measureText = (q, m) => `${roundQty(q, m.unit)} ${unitWord(q, m)}`;
 
 function finalItems(p) {
   return p.items.map(({ base, factor }) => {
     const it = factor === 1 ? structuredClone(base) : scaleItem(base, factor);
     const m = measure(base);
-    if (m) it.amount = measureText(m.qty * factor, m.unit);
-    else if (factor !== 1) it.amount = `${it.amount} ×${factor}`;
+    if (m) {
+      const q = m.qty * factor;
+      Object.assign(it, { quantity: roundQty(q, m.unit), unit: m.unit, unitPlural: m.plural });
+      // Keep the AI's own words ("2 large eggs") until the quantity changes.
+      if (factor !== 1 || base.source === 'recipe' || !it.amount) it.amount = measureText(q, m);
+    } else if (factor !== 1) it.amount = `${it.amount} ×${factor}`;
     return it;
   });
 }
@@ -665,7 +683,9 @@ async function send(textArg) {
   if (c.proposal && (c.proposal.dirty || !c.turns.length)) {
     const items = finalItems(c.proposal);
     const current = items.map(it => ({
-      name: it.name, amount: it.amount, grams: it.grams, nutrients: compactNutrients(it.nutrients),
+      name: it.name, amount: it.amount,
+      ...(it.quantity ? { quantity: it.quantity, unit: it.unit, unit_plural: it.unitPlural } : {}),
+      grams: it.grams, nutrients: compactNutrients(it.nutrients),
       ...(it.source ? { source: it.source } : {}),
       ...(it.recipeId ? { recipe: recipeRef({ id: it.recipeId }) } : {}),
     }));
@@ -1267,9 +1287,13 @@ function proposalCard(c) {
       rowCells[i][n.id] = inp;
       return h('td', null, inp);
     });
-    // An item measured in a standard unit (recipe portions included) is set in that unit; others by a multiplier.
+    // An item with a quantity is set in its own unit (recipe portions in grams); others by a multiplier.
     const meas = measure(row.base);
     const weighed = !!meas;
+    const unitLabel = weighed ? h('span', null, ` ${unitWord(meas.qty * row.factor, meas)}`) : null;
+    const approxGrams = () => (weighed && meas.unit !== 'g' && meas.unit !== 'ml' && row.base.grams > 0
+      ? `≈ ${Math.round(row.base.grams * row.factor)} ${row.base.source && /ml$/.test(row.base.amount) ? 'ml' : 'g'}` : '');
+    const approx = h('span', null, approxGrams());
     const gramsInput = weighed ? h('input', {
       type: 'number', inputmode: 'decimal', step: 'any', min: '0', class: 'cell-input factor', id: `grams-${i}`,
       value: String(roundQty(meas.qty * row.factor, meas.unit)), 'aria-label': `${row.base.name} ${meas.unit}`,
@@ -1281,6 +1305,8 @@ function proposalCard(c) {
           const v = row.base.nutrients[n.id];
           rowCells[i][n.id].value = v === null || v === undefined ? '' : String(Math.round(v * row.factor * 100) / 100);
         }
+        unitLabel.textContent = ` ${unitWord(q, meas)}`;
+        approx.textContent = approxGrams();
         refreshTotals();
       },
     }) : null;
@@ -1306,11 +1332,11 @@ function proposalCard(c) {
       h('td', { class: 'sticky' },
         h('textarea', { class: 'name-input', rows: 2, value: row.base.name, 'aria-label': 'Item name', oninput: e => { row.base.name = e.target.value.replace(/\n/g, ' '); p.dirty = true; } }),
         h('div', { class: 'muted small item-meta' },
-          weighed ? null : h('div', null, scanned ? null : [row.base.amount, grams.textContent ? ' · ' : ''], grams),
+          weighed ? (approx.textContent ? h('div', null, approx) : null) : h('div', null, scanned ? null : [row.base.amount, grams.textContent ? ' · ' : ''], grams),
           tag ? h('div', null, h('span', { class: 'src-tag' }, tag))
             : row.base.confidence && row.base.confidence !== 'high' ? h('div', { class: `conf ${row.base.confidence}` }, `${row.base.confidence} confidence`) : null),
         h('div', { class: 'item-tools' },
-          weighed ? h('label', { class: 'small muted' }, gramsInput, ` ${meas.unit}`) : h('label', { class: 'small muted' }, '× ', factorInput),
+          weighed ? h('label', { class: 'small muted' }, gramsInput, unitLabel) : h('label', { class: 'small muted' }, '× ', factorInput),
           h('button', { class: 'link danger small', onclick: () => { p.items.splice(i, 1); p.dirty = true; render(); } }, 'remove'))),
       cells);
   });
@@ -2400,9 +2426,9 @@ async function exportItemsCSV() {
   const entries = (await db.allEntries()).sort((a, b) => (a.loggedAt || '').localeCompare(b.loggedAt || ''));
   if (!entries.length) { toast('Nothing to export'); return; }
   const all = allNutrients(state.settings);
-  const rows = [['entry_id', 'date', 'logged_at', 'time_zone', 'meal', 'entry_text', 'item', 'amount', 'grams', 'confidence', 'source', 'barcode', ...all.map(n => `${n.id}_${n.unit}`)]];
+  const rows = [['entry_id', 'date', 'logged_at', 'time_zone', 'meal', 'entry_text', 'item', 'amount', 'quantity', 'unit', 'grams', 'confidence', 'source', 'barcode', ...all.map(n => `${n.id}_${n.unit}`)]];
   for (const e of entries) for (const it of e.items) {
-    rows.push([e.id, e.date, e.loggedAt, e.timeZone, e.meal, e.text, it.name, it.amount, it.grams, it.confidence, it.source || 'ai', it.barcode || '', ...all.map(n => it.nutrients?.[n.id] ?? '')]);
+    rows.push([e.id, e.date, e.loggedAt, e.timeZone, e.meal, e.text, it.name, it.amount, it.quantity ?? '', it.unit ?? '', it.grams, it.confidence, it.source || 'ai', it.barcode || '', ...all.map(n => it.nutrients?.[n.id] ?? '')]);
   }
   download(`${isoDate()}-food-log-items.csv`, toCSV(rows), 'text/csv');
 }

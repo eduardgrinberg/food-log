@@ -50,10 +50,14 @@ export function buildSchema(nutrients, mode = 'log') {
         type: 'array',
         items: {
           type: 'object', additionalProperties: false,
-          required: ['name', 'amount', 'grams', 'confidence', 'recipe', 'nutrients'],
+          required: ['name', 'amount', 'quantity', 'unit', 'unit_plural', 'grams', 'confidence', 'recipe', 'nutrients'],
           properties: {
             name: { type: 'string' },
             amount: { type: 'string' },
+            // The portion as a count of one unit ("2" × "egg"), so the app can edit it unit by unit.
+            quantity: { type: 'number' },
+            unit: { type: 'string' },
+            unit_plural: { type: 'string' },
             grams: numOrNull,
             confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
             // The handle of a saved recipe this item is a portion of (its weight is in grams).
@@ -114,7 +118,8 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 
 ## How to fill a proposal
 - One item per distinct food or drink. Split composite dishes into parts only when that makes the estimate better (e.g. cooking oil, sauce, dressing).
-- name: short and specific, including brand when known. amount: the portion in plain words, as the user would say it ("2 large eggs", "1 cup cooked rice"). grams: your estimate of the edible weight in grams (ml for drinks), or null. When the user gives the amount in a standard unit of weight or volume, set amount to exactly the number and the unit, nothing else: grams for g and kg ("150 g chicken", "0.2 kg" → "200 g"), milliliters for ml and liters ("330 ml", "1.5 l" → "1500 ml"), otherwise the user's unit as oz, lb, fl oz, cup, tbsp or tsp ("6 oz", "1.5 cup", "2 tbsp"). Use digits with a decimal point, no fractions or words. The app then lets them edit the item in that unit, one unit at a time.
+- name: short and specific, including brand when known. amount: the portion in plain words, as the user would say it ("2 large eggs", "1 cup cooked rice"). grams: your estimate of the edible weight in grams (ml for drinks), or null.
+- quantity, unit, unit_plural: the same portion as a number of one unit, so the user can change it one unit at a time. unit is the singular form of one unit, unit_plural its plural, both in the user's language. For a standard unit of weight or volume use g (also for kg: 0.2 kg is quantity 200, unit "g"), ml (also for liters: 1.5 l is 1500 ml), oz, lb, fl oz, cup, tbsp or tsp, with unit_plural the same except "cups". For anything else use the thing being counted, without the food's other words: "2 large eggs" is 2, "large egg", "large eggs"; "3 slices of bread" is 3, "slice", "slices"; "a banana" is 1, "banana", "bananas"; "a spoon of honey" is 1, "spoon", "spoons"; "a bowl of soup" is 1, "bowl", "bowls". With no countable amount ("some salad"), use 1 and "portion", "portions". quantity is a positive number in digits, and the amount must agree with it.
 - nutrients: a list of {id, value} pairs, one per nutrient listed below, with the amount for the whole portion as eaten (not per 100 g) in exactly the listed unit.
 - Include every nutrient you can reasonably estimate. Leave a nutrient out only when you genuinely cannot estimate it: absence means "unknown". Never write 0 to mean unknown; 0 means the food really contains none (e.g. cholesterol in olive oil, alcohol in water).
 - Base values on standard composition data (USDA FoodData Central, national food tables) or the product label when a brand is named and you know it. Account for cooking method and added fat.
@@ -155,7 +160,8 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 
 ## How to fill a proposal
 - One item per ingredient, with the amount used in the whole recipe. Salt, spices and herbs used in small amounts can share one item, but keep salt separate when its amount is known, for sodium.
-- name: short and specific, including brand when known. amount: as the recipe says it ("2 cups dry red lentils", "3 tbsp olive oil"); when it gives a standard unit of weight or volume, write exactly the number and the unit, nothing else: grams for g and kg ("400 g", "1.2 kg" → "1200 g"), milliliters for ml and liters ("1.5 l" → "1500 ml"), otherwise the recipe's unit as oz, lb, fl oz, cup, tbsp or tsp ("2 cup", "3 tbsp"). Use digits with a decimal point, no fractions or words. grams: the weight in grams (ml for liquids) of the ingredient as it goes in, usually raw or dry. Give it for every ingredient, including water, stock and other liquids added: the app adds them up to get the weight of the dish.
+- name: short and specific, including brand when known. amount: as the recipe says it ("2 cups dry red lentils", "3 tbsp olive oil"). grams: the weight in grams (ml for liquids) of the ingredient as it goes in, usually raw or dry. Give it for every ingredient, including water, stock and other liquids added: the app adds them up to get the weight of the dish.
+- quantity, unit, unit_plural: the same portion as a number of one unit, so the user can change it one unit at a time. unit is the singular form of one unit, unit_plural its plural, both in the recipe's language. For a standard unit of weight or volume use g (also for kg: 0.2 kg is quantity 200, unit "g"), ml (also for liters: 1.5 l is 1500 ml), oz, lb, fl oz, cup, tbsp or tsp, with unit_plural the same except "cups". For anything else use the thing being counted, without the food's other words: "2 large eggs" is 2, "large egg", "large eggs"; "3 slices of bread" is 3, "slice", "slices"; "a banana" is 1, "banana", "bananas"; "a spoon of honey" is 1, "spoon", "spoons"; "a bowl of soup" is 1, "bowl", "bowls". With no countable amount ("some salad"), use 1 and "portion", "portions". quantity is a positive number in digits, and the amount must agree with it.
 - Count only what ends up in the food: oil left in the pan, pasta water poured away, a marinade thrown out and alcohol cooked off are not eaten. Say what you assumed in assumptions.
 - nutrients: a list of {id, value} pairs, one per nutrient listed below, with the amount for the ingredient's whole amount in the recipe (not per 100 g), in exactly the listed unit.
 - Include every nutrient you can reasonably estimate. Leave a nutrient out only when you genuinely cannot estimate it: absence means "unknown". Never write 0 to mean unknown; 0 means the food really contains none.
@@ -267,6 +273,13 @@ async function callOpenAI({ key, baseUrl, model, system, schema, conversation, o
 }
 
 // Normalize whatever came back into the shape the UI expects.
+// { quantity, unit, unitPlural } when the item names a positive quantity of a unit, else nothing.
+function unitOf(it) {
+  const q = it.quantity, unit = String(it.unit || '').trim();
+  if (!(typeof q === 'number' && Number.isFinite(q) && q > 0) || !unit) return {};
+  return { quantity: q, unit, unitPlural: String(it.unit_plural || '').trim() || unit };
+}
+
 export function normalizeTurn(parsed, nutrients, mode = 'log') {
   const ids = nutrients.map(n => n.id);
   const items = Array.isArray(parsed.items) ? parsed.items : [];
@@ -299,6 +312,7 @@ export function normalizeTurn(parsed, nutrients, mode = 'log') {
       return {
         name: String(it.name || 'Item'),
         amount: String(it.amount || ''),
+        ...unitOf(it),
         grams: typeof it.grams === 'number' ? it.grams : null,
         confidence: ['high', 'medium', 'low'].includes(it.confidence) ? it.confidence : 'medium',
         nutrients: nutrientsOut,
@@ -371,12 +385,12 @@ export async function mockTurn({ settings, conversation, onUsage, mode = 'log', 
       total_grams: total,
       assumptions: ['Red lentils weighed dry', 'Oil fully absorbed into the soup'],
       items: [
-        { name: 'Red lentils, dry', amount: '2 cups', grams: 400, confidence: 'medium', nutrients: v({ calories: 1432, protein: 96, carbs: 252, fat: 8.6, fiber: 44, sugar: 8, sodium: 28, sat_fat: 1.5 }) },
-        { name: 'Olive oil', amount: '3 tbsp', grams: 40, confidence: 'medium', nutrients: v({ calories: 354, protein: 0, carbs: 0, fat: 40, fiber: 0, sugar: 0, sodium: 1, sat_fat: 5.5 }) },
-        { name: 'Onion', amount: '1 large', grams: 150, confidence: 'medium', nutrients: v({ calories: 60, protein: 1.7, carbs: 14, fat: 0.2, fiber: 2.6, sugar: 6.3, sodium: 6 }) },
-        { name: 'Carrots', amount: '2 medium', grams: 120, confidence: 'medium', nutrients: v({ calories: 49, protein: 1.1, carbs: 11.5, fat: 0.3, fiber: 3.4, sugar: 5.7, sodium: 83 }) },
-        { name: 'Salt', amount: '1 tsp', grams: 6, confidence: 'medium', nutrients: v({ calories: 0, protein: 0, carbs: 0, fat: 0, sodium: 2325 }) },
-        { name: 'Water', amount: '1.5 l', grams: 1500, confidence: 'high', nutrients: v({ calories: 0, protein: 0, carbs: 0, fat: 0, sugar: 0, sodium: 0 }) },
+        { name: 'Red lentils, dry', amount: '2 cups', quantity: 2, unit: 'cup', unit_plural: 'cups', grams: 400, confidence: 'medium', nutrients: v({ calories: 1432, protein: 96, carbs: 252, fat: 8.6, fiber: 44, sugar: 8, sodium: 28, sat_fat: 1.5 }) },
+        { name: 'Olive oil', amount: '3 tbsp', quantity: 3, unit: 'tbsp', unit_plural: 'tbsp', grams: 40, confidence: 'medium', nutrients: v({ calories: 354, protein: 0, carbs: 0, fat: 40, fiber: 0, sugar: 0, sodium: 1, sat_fat: 5.5 }) },
+        { name: 'Onion', amount: '1 large', quantity: 1, unit: 'large onion', unit_plural: 'large onions', grams: 150, confidence: 'medium', nutrients: v({ calories: 60, protein: 1.7, carbs: 14, fat: 0.2, fiber: 2.6, sugar: 6.3, sodium: 6 }) },
+        { name: 'Carrots', amount: '2 medium', quantity: 2, unit: 'medium carrot', unit_plural: 'medium carrots', grams: 120, confidence: 'medium', nutrients: v({ calories: 49, protein: 1.1, carbs: 11.5, fat: 0.3, fiber: 3.4, sugar: 5.7, sodium: 83 }) },
+        { name: 'Salt', amount: '1 tsp', quantity: 1, unit: 'tsp', unit_plural: 'tsp', grams: 6, confidence: 'medium', nutrients: v({ calories: 0, protein: 0, carbs: 0, fat: 0, sodium: 2325 }) },
+        { name: 'Water', amount: '1.5 l', quantity: 1500, unit: 'ml', unit_plural: 'ml', grams: 1500, confidence: 'high', nutrients: v({ calories: 0, protein: 0, carbs: 0, fat: 0, sugar: 0, sodium: 0 }) },
       ],
     });
   }
@@ -386,7 +400,7 @@ export async function mockTurn({ settings, conversation, onUsage, mode = 'log', 
     const g = Number((said.match(/(\d+(?:\.\d+)?)\s*g\b/) || [])[1]) || (/half|חצי|половин/.test(said) ? 150 : 300);
     return mock({
       kind: 'proposal', title: named.name, message: `${g} g of your ${named.name}.`, speech: `${named.name}. Should I log it?`, meal: null, questions: [], assumptions: [],
-      items: [{ name: named.name, amount: `${g} g`, grams: g, confidence: 'medium', recipe: String(named.id).slice(0, 8), nutrients: { ...z(), calories: 1 } }],
+      items: [{ name: named.name, amount: `${g} g`, quantity: g, unit: 'g', unit_plural: 'g', grams: g, confidence: 'medium', recipe: String(named.id).slice(0, 8), nutrients: { ...z(), calories: 1 } }],
     });
   }
   // A measured amount in the first message ("150 g chicken", "330 ml orange juice", "2 tbsp olive oil").
@@ -401,7 +415,7 @@ export async function mockTurn({ settings, conversation, onUsage, mode = 'log', 
     }[unit];
     return mock({
       kind: 'proposal', title: name, message: `${q} ${unit} of ${name.toLowerCase()}.`, speech: `${name}, ${Math.round(per.calories * q)} calories. Should I log it?`, meal: null, questions: [], assumptions: [],
-      items: [{ name, amount: `${q} ${unit}`, grams: q * gPer, confidence: 'high', recipe: null, nutrients: { ...z(), ...Object.fromEntries(Object.entries(per).map(([k, v]) => [k, v * q])) } }],
+      items: [{ name, amount: `${q} ${unit}`, quantity: q, unit, unit_plural: unit, grams: q * gPer, confidence: 'high', recipe: null, nutrients: { ...z(), ...Object.fromEntries(Object.entries(per).map(([k, v]) => [k, v * q])) } }],
     });
   }
   if (userTurns.length === 1 && userTurns[0].image) {
@@ -412,8 +426,8 @@ export async function mockTurn({ settings, conversation, onUsage, mode = 'log', 
         kind: 'proposal', title: 'Grilled chicken with salad', message: 'From the photo: grilled chicken with a green salad.', speech: 'Grilled chicken, 248 calories, and a green salad with dressing, 140 calories. That is 388 calories. Should I log it?', meal: 'Lunch', questions: [],
         assumptions: ['Chicken breast about 150 g, judged against a 26 cm plate', '1 tbsp olive oil dressing on the salad'],
         items: [
-          { name: 'Grilled chicken breast', amount: '1 piece (~150 g)', grams: 150, confidence: 'medium', nutrients: chicken },
-          { name: 'Green salad with olive oil dressing', amount: '1 side portion', grams: 180, confidence: 'low', nutrients: salad },
+          { name: 'Grilled chicken breast', amount: '1 piece (~150 g)', quantity: 1, unit: 'piece', unit_plural: 'pieces', grams: 150, confidence: 'medium', nutrients: chicken },
+          { name: 'Green salad with olive oil dressing', amount: '1 side portion', quantity: 1, unit: 'side portion', unit_plural: 'side portions', grams: 180, confidence: 'low', nutrients: salad },
         ],
       }, nutrients),
       raw: '{}', text: '{}', provider: 'mock', model: 'mock',
@@ -435,8 +449,8 @@ export async function mockTurn({ settings, conversation, onUsage, mode = 'log', 
       kind: 'proposal', title: 'Rice with fried eggs', message: 'Here is my estimate.', speech: 'White rice, 325 calories, and two fried eggs, 156 calories. That is 481 calories and 19 grams of protein. Should I log it, or change something?', meal: 'Lunch', questions: [],
       assumptions: ['White rice, cooked', 'Eggs fried in ~0 oil (non-stick)'],
       items: [
-        { name: 'White rice, cooked', amount: '1 medium bowl', grams: 250, confidence: 'medium', nutrients: rice },
-        { name: 'Eggs, fried', amount: '2 large', grams: 100, confidence: 'high', nutrients: eggs },
+        { name: 'White rice, cooked', amount: '1 medium bowl', quantity: 1, unit: 'medium bowl', unit_plural: 'medium bowls', grams: 250, confidence: 'medium', nutrients: rice },
+        { name: 'Eggs, fried', amount: '2 large eggs', quantity: 2, unit: 'large egg', unit_plural: 'large eggs', grams: 100, confidence: 'high', nutrients: eggs },
       ],
     }, nutrients),
     raw: '{}', text: '{}', provider: 'mock', model: 'mock',
