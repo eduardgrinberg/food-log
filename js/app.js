@@ -20,7 +20,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.15.0';
+const APP_VERSION = '1.16.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state

@@ -150,6 +150,9 @@ export function reattachScanned(newItems, prevItems) {
     const nutrients = {};
     for (const [id, v] of Object.entries(prev.nutrients)) nutrients[id] = typeof v === 'number' ? v * f : null;
     for (const [id, v] of Object.entries(it.nutrients)) if (!(id in nutrients)) nutrients[id] = v;
+    // Net carbs come only from the label: the AI's carbs − fiber would subtract fiber twice
+    // from a label whose carbohydrate figure already excludes it (EU style).
+    if (!('net_carbs' in prev.nutrients)) nutrients.net_carbs = null;
     const unit = /ml\b/.test(prev.amount) ? 'ml' : 'g';
     return { ...prev, grams, amount: f === 1 ? prev.amount : `${round1(grams)} ${unit}`, nutrients };
   });

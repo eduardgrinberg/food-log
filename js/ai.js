@@ -9,7 +9,7 @@
 // Calls go straight from the browser to the provider with the user's own API key;
 // there is no server in between.
 
-import { allNutrients } from './nutrients.js';
+import { allNutrients, netCarbs } from './nutrients.js';
 
 export const PROVIDERS = {
   anthropic: { label: 'Claude (Anthropic)', models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'] },
@@ -124,6 +124,7 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 - Include every nutrient you can reasonably estimate. Leave a nutrient out only when you genuinely cannot estimate it: absence means "unknown". Never write 0 to mean unknown; 0 means the food really contains none (e.g. cholesterol in olive oil, alcohol in water).
 - Base values on standard composition data (USDA FoodData Central, national food tables) or the product label when a brand is named and you know it. Account for cooking method and added fat.
 - Check consistency: calories should roughly equal 4 × protein + 4 × (carbs − fiber) + 9 × fat + 7 × alcohol + 2 × fiber.
+- net_carbs: carbs − fiber, and lower only by the sugar alcohols and allulose in the food (erythritol and allulose in full, maltitol, sorbitol, xylitol and other sugar alcohols about half). Give it whenever you give carbs. Most foods have no sugar alcohols, so it is simply carbs − fiber; look for them in sugar-free, keto and diabetic products, protein bars and sweeteners.
 - confidence: high for packaged foods with known labels and weighed portions, medium for typical home portions, low for guesses (restaurant food, vague amounts).
 - recipe: null, unless the item is one of the user's saved recipes (listed at the end, if they have any).
 - assumptions: short phrases stating what you assumed (portion size, cooking oil, brand). Empty when nothing was assumed.
@@ -167,6 +168,7 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 - Include every nutrient you can reasonably estimate. Leave a nutrient out only when you genuinely cannot estimate it: absence means "unknown". Never write 0 to mean unknown; 0 means the food really contains none.
 - Base values on standard composition data (USDA FoodData Central, national food tables) for the raw or dry form as weighed, or the product label when a brand is named and you know it.
 - Check consistency: calories should roughly equal 4 × protein + 4 × (carbs − fiber) + 9 × fat + 7 × alcohol + 2 × fiber.
+- net_carbs: carbs − fiber, and lower only by the sugar alcohols and allulose in the food (erythritol and allulose in full, maltitol, sorbitol, xylitol and other sugar alcohols about half). Give it whenever you give carbs. Most foods have no sugar alcohols, so it is simply carbs − fiber; look for them in sugar-free, keto and diabetic products, protein bars and sweeteners.
 - confidence: high for weighed amounts and known labels, medium for typical measures (cups, spoons, "1 onion"), low for guesses.
 - recipe: null, unless the ingredient is another of the user's saved recipes (listed at the end, if they have any).
 - total_grams: the weight of the finished dish after cooking, only if the user gave it (they weighed it); otherwise null, and the app uses the sum of the ingredients' grams. When cooking changes the weight a lot (baking, roasting, frying, reducing a sauce, simmering off water) and the user did not weigh it, say in assumptions that the weight is the sum of the raw ingredients and that weighing the finished dish makes logging by weight exact.
@@ -318,6 +320,8 @@ export function normalizeTurn(parsed, nutrients, mode = 'log') {
         const v = src[id];
         nutrientsOut[id] = typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
       }
+      // Net carbs: filled from carbs − fiber when the model left it out, and never above it.
+      if (ids.includes('net_carbs')) nutrientsOut.net_carbs = netCarbs(nutrientsOut);
       return {
         name: String(it.name || 'Item'),
         amount: String(it.amount || ''),
@@ -505,6 +509,7 @@ Reply with one JSON object:
   - Energy: use the kcal figure. If only kJ is printed, divide by 4.184.
   - Sodium in mg. If only salt is printed, sodium mg = salt g x 400.
   - Carbohydrates: the carbohydrate line as printed. In notes, say whether this label's carbohydrate figure appears to exclude fiber (common outside the US).
+  - Net carbs (net_carbs): the one value worked out rather than transcribed, from the printed lines only. If the label prints net carbs, use it. Otherwise start from the carbohydrate line: subtract fiber if the carbohydrate figure includes it (US style), not if it already excludes it (EU and many other labels). Then subtract any printed sugar alcohols (polyols) or allulose: erythritol and allulose in full, other or unnamed sugar alcohols half. Leave it out if you cannot tell which way the carbohydrate figure was given.
 - serving_size: grams (or ml) of one serving if printed, else null. package_size: net weight or volume of the package in grams or ml if visible, else null.
 - notes: one short sentence on anything uncertain (blurry digits, cut-off rows). Empty if none.
 

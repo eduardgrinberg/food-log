@@ -10,6 +10,7 @@ export const CATALOG = [
   { id: 'carbs',       label: 'Carbs',           unit: 'g',    group: 'Macros', hint: 'total carbohydrate, including fiber' },
   { id: 'fat',         label: 'Fat',             unit: 'g',    group: 'Macros', hint: 'total fat' },
   { id: 'fiber',       label: 'Fiber',           unit: 'g',    group: 'Carbs & fats' },
+  { id: 'net_carbs',   label: 'Net carbs',       unit: 'g',    group: 'Carbs & fats', hint: 'absorbed carbohydrate: total carbs minus fiber, minus sugar alcohols and allulose (erythritol and allulose in full, maltitol and other sugar alcohols about half)' },
   { id: 'sugar',       label: 'Sugars',          unit: 'g',    group: 'Carbs & fats', hint: 'total sugars' },
   { id: 'added_sugar', label: 'Added sugar',     unit: 'g',    group: 'Carbs & fats' },
   { id: 'sat_fat',     label: 'Saturated fat',   unit: 'g',    group: 'Carbs & fats' },
@@ -48,6 +49,7 @@ const DEFAULT_GOALS = {
   sugar:    { tracked: true, goal: 50,   goalType: 'max' },
   sat_fat:  { tracked: true, goal: 20,   goalType: 'max' },
   sodium:   { tracked: true, goal: 2300, goalType: 'max' },
+  net_carbs:   { goal: 50, goalType: 'max' },
   added_sugar: { goal: 25, goalType: 'max' },
   trans_fat:   { goal: 2, goalType: 'max' },
   omega3:      { goal: 1.6, goalType: 'min' },
@@ -119,6 +121,12 @@ export function normalizeSettings(stored) {
   for (const c of s.custom) if (!s.nutrients[c.id]) s.nutrients[c.id] = { tracked: true, goal: null, goalType: 'none' };
   const known = new Set([...CATALOG.map(n => n.id), ...s.custom.map(c => c.id)]);
   const order = (stored.order || []).filter(id => known.has(id));
+  // A nutrient new to the catalog goes after its catalog neighbour (net carbs after fiber), not last.
+  CATALOG.forEach((n, i) => {
+    if (order.includes(n.id)) return;
+    const prev = CATALOG.slice(0, i).map(c => c.id).reverse().find(id => order.includes(id));
+    order.splice(prev ? order.indexOf(prev) + 1 : 0, 0, n.id);
+  });
   for (const id of known) if (!order.includes(id)) order.push(id);
   s.order = order;
   return s;
@@ -156,6 +164,17 @@ export function sumAll(items, ids) {
   const out = {};
   for (const id of ids) out[id] = sumNutrient(items, id);
   return out;
+}
+
+// Net carbs for one item's nutrients: the estimate when there is one, never above carbs − fiber
+// when those are known (net carbs only go lower, for sugar alcohols and allulose); with no
+// estimate, carbs − fiber; null when that is unknown too.
+export function netCarbs(n) {
+  const num = v => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const carbs = num(n?.carbs), fiber = num(n?.fiber), net = num(n?.net_carbs);
+  const cap = carbs !== null && fiber !== null ? Math.max(0, carbs - fiber) : carbs;
+  if (net !== null) return cap !== null ? Math.min(Math.max(0, net), cap) : Math.max(0, net);
+  return carbs !== null && fiber !== null ? cap : null;
 }
 
 export function scaleItem(item, factor) {
