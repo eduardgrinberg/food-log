@@ -118,8 +118,8 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 
 ## How to fill a proposal
 - One item per distinct food or drink. Split composite dishes into parts only when that makes the estimate better (e.g. cooking oil, sauce, dressing).
-- name: short and specific, including brand when known. amount: the portion in plain words, as the user would say it ("2 large eggs", "1 cup cooked rice"). grams: your estimate of the edible weight in grams (ml for drinks), or null.
-- quantity, unit, unit_plural: the same portion as a number of one unit, so the user can change it one unit at a time. unit is the singular form of one unit, unit_plural its plural, both in the user's language. For a standard unit of weight or volume use g (also for kg: 0.2 kg is quantity 200, unit "g"), ml (also for liters: 1.5 l is 1500 ml), oz, lb, fl oz, cup, tbsp or tsp, with unit_plural the same except "cups". For anything else use the thing being counted, without the food's other words: "2 large eggs" is 2, "large egg", "large eggs"; "3 slices of bread" is 3, "slice", "slices"; "a banana" is 1, "banana", "bananas"; "a spoon of honey" is 1, "spoon", "spoons"; "a bowl of soup" is 1, "bowl", "bowls". With no countable amount ("some salad"), use 1 and "portion", "portions". quantity is a positive number in digits, and the amount must agree with it.
+- name: short and specific, including brand when known. amount: the portion as a weight, exactly the number and the unit ("300 g", or "250 ml" for a drink). grams: your estimate of the edible weight in grams (ml for drinks). Always give it.
+- quantity, unit, unit_plural: every item is recorded by weight. unit and unit_plural are both "g", and quantity is the weight in grams, the same number as grams. For drinks use "ml" and the volume. Never use a count or a household measure as the unit: when the user names pieces, slices, cups, spoons, bowls, glasses, oz or any other unit, estimate what that weighs and give the grams ("2 large eggs" is quantity 100, unit "g"; "2 tbsp olive oil" is 27 g; "a glass of milk" is 250 ml; "0.2 kg" is 200 g). When you converted a count or a measure, say so in assumptions with the weight you used ("1 medium cucumber ≈ 200 g"), so the user can check it. quantity is a positive number in digits.
 - nutrients: a list of {id, value} pairs, one per nutrient listed below, with the amount for the whole portion as eaten (not per 100 g) in exactly the listed unit.
 - Include every nutrient you can reasonably estimate. Leave a nutrient out only when you genuinely cannot estimate it: absence means "unknown". Never write 0 to mean unknown; 0 means the food really contains none (e.g. cholesterol in olive oil, alcohol in water).
 - Base values on standard composition data (USDA FoodData Central, national food tables) or the product label when a brand is named and you know it. Account for cooking method and added fat.
@@ -160,8 +160,8 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 
 ## How to fill a proposal
 - One item per ingredient, with the amount used in the whole recipe. Salt, spices and herbs used in small amounts can share one item, but keep salt separate when its amount is known, for sodium.
-- name: short and specific, including brand when known. amount: as the recipe says it ("2 cups dry red lentils", "3 tbsp olive oil"). grams: the weight in grams (ml for liquids) of the ingredient as it goes in, usually raw or dry. Give it for every ingredient, including water, stock and other liquids added: the app adds them up to get the weight of the dish.
-- quantity, unit, unit_plural: the same portion as a number of one unit, so the user can change it one unit at a time. unit is the singular form of one unit, unit_plural its plural, both in the recipe's language. For a standard unit of weight or volume use g (also for kg: 0.2 kg is quantity 200, unit "g"), ml (also for liters: 1.5 l is 1500 ml), oz, lb, fl oz, cup, tbsp or tsp, with unit_plural the same except "cups". For anything else use the thing being counted, without the food's other words: "2 large eggs" is 2, "large egg", "large eggs"; "3 slices of bread" is 3, "slice", "slices"; "a banana" is 1, "banana", "bananas"; "a spoon of honey" is 1, "spoon", "spoons"; "a bowl of soup" is 1, "bowl", "bowls". With no countable amount ("some salad"), use 1 and "portion", "portions". quantity is a positive number in digits, and the amount must agree with it.
+- name: short and specific, including brand when known. amount: the ingredient as a weight, exactly the number and the unit ("400 g", or "1500 ml" for water, stock and other liquids). grams: the weight in grams (ml for liquids) of the ingredient as it goes in, usually raw or dry. Give it for every ingredient, including water, stock and other liquids added: the app adds them up to get the weight of the dish.
+- quantity, unit, unit_plural: every ingredient is recorded by weight. unit and unit_plural are both "g", and quantity is the weight in grams, the same number as grams. For liquids use "ml" and the volume. Never use a count or a household measure as the unit: when the recipe gives pieces, cups, spoons, oz or any other unit, estimate what that weighs and give the grams ("2 cups dry red lentils" is quantity 400, unit "g"; "1 large onion" is 150 g; "3 tbsp olive oil" is 40 g; "1.5 l water" is 1500 ml). When you converted a count or a measure, say so in assumptions with the weight you used, so the user can check it. quantity is a positive number in digits.
 - Count only what ends up in the food: oil left in the pan, pasta water poured away, a marinade thrown out and alcohol cooked off are not eaten. Say what you assumed in assumptions.
 - nutrients: a list of {id, value} pairs, one per nutrient listed below, with the amount for the ingredient's whole amount in the recipe (not per 100 g), in exactly the listed unit.
 - Include every nutrient you can reasonably estimate. Leave a nutrient out only when you genuinely cannot estimate it: absence means "unknown". Never write 0 to mean unknown; 0 means the food really contains none.
@@ -273,9 +273,18 @@ async function callOpenAI({ key, baseUrl, model, system, schema, conversation, o
 }
 
 // Normalize whatever came back into the shape the UI expects.
-// { quantity, unit, unitPlural } when the item names a positive quantity of a unit, else nothing.
+// Every AI item is recorded by weight: { quantity, unit, unitPlural, grams, amount } in g (ml for a
+// volume), from the item's grams. A count or household measure the model still returned ("1" ×
+// "cucumber", "2" × "tbsp") is replaced by its grams. With no grams, the item keeps the unit it gave
+// (or nothing when it gave none).
+const VOLUME = /^(?:ml|millilit(?:er|re)s?|[cd]?l|lit(?:er|re)s?|fl\.?\s*oz|мл|л|литр(?:а|ов)?|מ["״]?ל|ליטר(?:ים)?)$/i;
 function unitOf(it) {
-  const q = it.quantity, unit = String(it.unit || '').trim();
+  const q = it.quantity, unit = String(it.unit || '').trim(), g = it.grams;
+  if (typeof g === 'number' && Number.isFinite(g) && g > 0) {
+    const w = Math.round(g * 10) / 10;
+    const u = unit.toLowerCase() === 'ml' || VOLUME.test(unit.replace(/\.$/, '')) ? 'ml' : 'g';
+    return { quantity: w, unit: u, unitPlural: u, grams: w, amount: `${w} ${u}` };
+  }
   if (!(typeof q === 'number' && Number.isFinite(q) && q > 0) || !unit) return {};
   return { quantity: q, unit, unitPlural: String(it.unit_plural || '').trim() || unit };
 }
@@ -312,8 +321,8 @@ export function normalizeTurn(parsed, nutrients, mode = 'log') {
       return {
         name: String(it.name || 'Item'),
         amount: String(it.amount || ''),
-        ...unitOf(it),
         grams: typeof it.grams === 'number' ? it.grams : null,
+        ...unitOf(it),
         confidence: ['high', 'medium', 'low'].includes(it.confidence) ? it.confidence : 'medium',
         nutrients: nutrientsOut,
         recipe: typeof it.recipe === 'string' && it.recipe.trim() ? it.recipe.trim() : null,

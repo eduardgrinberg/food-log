@@ -20,7 +20,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.14.0';
+const APP_VERSION = '1.15.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -349,7 +349,7 @@ function entryCard(e, tracked) {
       h('div', { class: 'table-wrap' }, h('table', { class: 'ntable' },
         h('thead', null, h('tr', null, h('th', { class: 'sticky' }, 'Item'), shown.map(n => h('th', null, n.label, h('div', { class: 'unit' }, n.unit))))),
         h('tbody', null, e.items.map(it => h('tr', null,
-          h('td', { class: 'sticky' }, h('div', null, it.name), h('div', { class: 'muted small' }, [it.amount, it.grams ? `${Math.round(it.grams)} g` : null].filter(Boolean).join(' · '))),
+          h('td', { class: 'sticky' }, h('div', null, it.name), h('div', { class: 'muted small' }, amountText(it))),
           shown.map(n => h('td', null, fmt(it.nutrients?.[n.id], n.unit)))))))),
       e.assumptions?.length ? h('ul', { class: 'assumptions' }, e.assumptions.map(a => h('li', null, a))) : null,
       e.ai?.requests ? h('p', { class: 'muted small' }, `AI cost ${chatCostText(e.ai)} · ${e.ai.requests} request${e.ai.requests === 1 ? '' : 's'} · ${e.ai.models.join(', ')}`) : null,
@@ -401,9 +401,10 @@ function proposalFrom(items, meal, assumptions) {
   };
 }
 
-// Every item is a quantity of one unit ("2" × "egg", "150" × "g", "1.5" × "tbsp") and is edited one
-// unit at a time. The AI gives quantity and unit; recipe portions are grams; scanned products and
-// entries logged before units existed are read from their amount ("150 g", "2 large eggs"). Standard
+// Every item is a quantity of one unit and is edited one unit at a time. AI items are by weight (g, or
+// ml for drinks: ai.js converts any count to grams); recipe portions are grams; scanned products and
+// entries logged before units existed are read from their amount ("150 g", "2 large eggs"). Older
+// entries may still carry a count unit ("2" × "large egg") and keep it when edited. Standard
 // units are normalized: kg and litres become g and ml. An item with no readable quantity keeps a
 // portion multiplier. [canonical unit, how many of it one of the matched unit is, the matched unit].
 const UNITS = [
@@ -443,6 +444,11 @@ function measure(it) {
   return um;
 }
 
+// An item's amount with its weight, unless the amount already is the weight ("300 g").
+function amountText(it) {
+  const isWeight = /^[\d.,]+\s*(?:g|ml)$/.test(String(it.amount || '').trim());
+  return [it.amount, it.grams && !isWeight ? `${Math.round(it.grams)} g` : null].filter(Boolean).join(' · ');
+}
 const roundQty = (q, unit) => { const k = unit === 'g' || unit === 'ml' ? 10 : 100; return Math.round(q * k) / k; };
 const unitWord = (q, m) => (roundQty(q, m.unit) === 1 ? m.unit : m.plural);
 const measureText = (q, m) => `${roundQty(q, m.unit)} ${unitWord(q, m)}`;
@@ -1575,7 +1581,7 @@ function recipeCard(r, tracked, lastG) {
         h('div', null, h('b', null, fmt(per100[n.id], n.unit)), h('span', { class: 'muted small' }, ` ${n.unit} ${n.label.toLowerCase()}`)))),
       h('div', { class: 'small muted' }, `Ingredients for the whole dish`),
       h('ul', { class: 'ingredients' }, r.items.map(it => h('li', null,
-        h('span', null, it.name, h('span', { class: 'muted small' }, ` · ${[it.amount, it.grams ? `${Math.round(it.grams)} g` : null].filter(Boolean).join(' · ')}`)),
+        h('span', null, it.name, h('span', { class: 'muted small' }, ` · ${amountText(it)}`)),
         h('span', { class: 'muted small' }, `${fmt(it.nutrients?.calories, 'kcal')} kcal`)))),
       r.assumptions?.length ? h('ul', { class: 'assumptions' }, r.assumptions.map(a => h('li', null, a))) : null,
       r.ai?.requests ? h('p', { class: 'muted small' }, `AI cost ${chatCostText(r.ai)} · ${r.ai.models.join(', ')}`) : null,
