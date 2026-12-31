@@ -138,10 +138,10 @@ export function itemFromProduct(product, amount) {
 
 const round1 = v => Math.round(v * 10) / 10;
 
-// After the AI revises a proposal, put back the exact label values of scanned items it
-// kept (matched by name), rescaled if it changed the amount.
+// After the AI revises a proposal, put back the exact values of scanned items and of a saved
+// recipe's ingredients that it kept (matched by name), rescaled if it changed the amount.
 export function reattachScanned(newItems, prevItems) {
-  const scanned = new Map(prevItems.filter(it => it.source && it.barcode).map(it => [it.name.trim().toLowerCase(), it]));
+  const scanned = new Map(prevItems.filter(it => (it.source && it.barcode) || it.fromRecipe).map(it => [it.name.trim().toLowerCase(), it]));
   return newItems.map(it => {
     const prev = scanned.get(it.name.trim().toLowerCase());
     if (!prev) return it;
@@ -154,7 +154,8 @@ export function reattachScanned(newItems, prevItems) {
     // from a label whose carbohydrate figure already excludes it (EU style).
     if (!('net_carbs' in prev.nutrients)) nutrients.net_carbs = null;
     const unit = /ml\b/.test(prev.amount) ? 'ml' : 'g';
-    return { ...prev, grams, amount: f === 1 ? prev.amount : `${round1(grams)} ${unit}`, nutrients };
+    const resized = f === 1 ? {} : { amount: `${round1(grams)} ${unit}`, quantity: round1(grams), unit, unitPlural: unit };
+    return { ...prev, grams, ...resized, nutrients };
   });
 }
 

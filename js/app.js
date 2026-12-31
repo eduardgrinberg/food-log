@@ -8,7 +8,7 @@ import {
   fmt, goalStatus, slugify, MACRO_IDS,
 } from './nutrients.js';
 import { runTurn, mockTurn, readLabel, mockReadLabel, PROVIDERS } from './ai.js';
-import { dishGrams, ingredientGrams, nutrientsFor, recipeItem, recipeLines, resolveRecipes, recipeRef, lastGrams } from './recipes.js';
+import { dishGrams, ingredientGrams, nutrientsFor, expandRecipe, recipeLines, resolveRecipes, recipeRef, lastGrams } from './recipes.js';
 import { lookupOpenFoodFacts, hasNutrition, itemFromProduct, reattachScanned, validBarcode } from './products.js';
 import { startScanner, cameraSupported, photoForAI, photoThumb } from './scan.js';
 import { priceFor, costOf, fmtUSD, fmtTokens } from './pricing.js';
@@ -20,7 +20,7 @@ import {
   rangeSummary, topFoods, mealSplit, historyLines, dayLogLines, toCSV, daysBetween,
 } from './stats.js';
 
-const APP_VERSION = '1.16.0';
+const APP_VERSION = '1.17.0';
 const MOCK = new URLSearchParams(location.search).has('mock');
 
 // ---------------------------------------------------------------- state
@@ -637,7 +637,10 @@ function scrollChatToEnd() { requestAnimationFrame(() => window.scrollTo({ top: 
 async function quickRecipes() {
   const used = new Map();
   for (const e of await db.entriesBetween(addDays(isoDate(), -60), isoDate())) {
-    for (const it of e.items || []) if (it.recipeId && (e.loggedAt || '') > (used.get(it.recipeId) || '')) used.set(it.recipeId, e.loggedAt || '');
+    for (const it of e.items || []) {
+      const id = it.recipeId || it.fromRecipe?.id;
+      if (id && (e.loggedAt || '') > (used.get(id) || '')) used.set(id, e.loggedAt || '');
+    }
   }
   return (await db.allRecipes())
     .sort((a, b) => (used.get(b.id) || '').localeCompare(used.get(a.id) || '') || (b.updatedAt || '').localeCompare(a.updatedAt || ''))
@@ -694,8 +697,9 @@ async function send(textArg) {
       grams: it.grams, nutrients: compactNutrients(it.nutrients),
       ...(it.source ? { source: it.source } : {}),
       ...(it.recipeId ? { recipe: recipeRef({ id: it.recipeId }) } : {}),
+      ...(it.fromRecipe ? { from_recipe: it.fromRecipe.name } : {}),
     }));
-    const scanned = items.some(it => it.source);
+    const scanned = items.some(it => it.source || it.fromRecipe);
     const what = recipeMode ? 'recipe' : 'entry';
     const why = !c.turns.length
       ? (recipeMode ? 'Here is my saved recipe' : scanned ? 'Here is the entry so far' : 'Here is an entry I logged before')
@@ -742,7 +746,7 @@ async function send(textArg) {
       const prev = c.proposal;
       const prevItems = prev ? finalItems(prev) : [];
       const usable = savedRecipes.filter(r => r.id !== c.editingId);
-      const items = resolveRecipes(reattachScanned(res.turn.items, prevItems), usable, prevItems);
+      const items = resolveRecipes(reattachScanned(res.turn.items, prevItems), usable, prevItems, { split: !recipeMode });
       c.proposal = proposalFrom(items, res.turn.meal || prev?.meal, res.turn.assumptions);
       if (recipeMode) c.proposal.totalGrams = res.turn.totalGrams ?? prev?.totalGrams ?? null;
       if (res.turn.title && !c.titleEdited) c.title = res.turn.title;
@@ -1339,6 +1343,7 @@ function proposalCard(c) {
         h('textarea', { class: 'name-input', rows: 2, value: row.base.name, 'aria-label': 'Item name', oninput: e => { row.base.name = e.target.value.replace(/\n/g, ' '); p.dirty = true; } }),
         h('div', { class: 'muted small item-meta' },
           weighed ? (approx.textContent ? h('div', null, approx) : null) : h('div', null, scanned ? null : [row.base.amount, grams.textContent ? ' · ' : ''], grams),
+          row.base.fromRecipe ? h('div', null, h('span', { class: 'src-tag' }, `from ${row.base.fromRecipe.name}`)) : null,
           tag ? h('div', null, h('span', { class: 'src-tag' }, tag))
             : row.base.confidence && row.base.confidence !== 'high' ? h('div', { class: `conf ${row.base.confidence}` }, `${row.base.confidence} confidence`) : null),
         h('div', { class: 'item-tools' },
@@ -1505,21 +1510,22 @@ async function defaultGrams(r) {
   return last || Math.round(Math.min(300, dishGrams(r) || 300));
 }
 
-// Put `grams` of a recipe into the meal on the Log screen: a new meal, or the one being put
-// together there. Without a weight, it adds the default and puts the cursor on its weight.
+// Put `grams` of a recipe into the meal on the Log screen, split into its ingredients for that
+// portion: a new meal, or the one being put together there. Without a weight, it adds the
+// default weight's ingredients.
 async function logRecipe(r, grams) {
-  const item = recipeItem(r, grams > 0 ? grams : await defaultGrams(r));
+  const items = expandRecipe(r, grams > 0 ? grams : await defaultGrams(r), await db.allRecipes());
+  if (!items.length) { toast(`“${r.name}” has no weight to split by`, 'error'); return; }
   let c = chats.log;
   if (!c || (c.editingId && !c.turns.length && !c.proposal)) c = chats.log = newChat({ date: isoDate() });
   if (c.proposal) {
-    c.proposal.items.push({ base: item, factor: 1 });
+    for (const item of items) c.proposal.items.push({ base: item, factor: 1 });
     c.proposal.dirty = true;
     toast(`Added ${r.name}`);
   } else {
-    c.proposal = proposalFrom([item], null, []);
+    c.proposal = proposalFrom(items, null, []);
     if (!c.turns.length) { c.title = r.name; c.thumb = r.photo || null; }
   }
-  if (!(grams > 0)) state.focusId = `grams-${c.proposal.items.length - 1}`;
   go('add');
 }
 

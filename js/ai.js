@@ -107,6 +107,7 @@ Every reply is exactly one JSON object with these fields: kind, message, speech,
 - If the user corrects or adds something after a proposal, reply with a complete revised proposal (every item, not only the changed one).
 - Items the user shows you with a "source" field ("label" or "openfoodfacts") come from the product's own nutrition label. Copy them into every proposal with the same name and values; change only the amount (scaling every value) if the user says they ate a different amount.
 - Items with source "recipe" are portions of one of the user's saved recipes. Copy them into every proposal with the same name, recipe and grams; change grams only if the user says they ate a different amount.
+- Items with a from_recipe field are the ingredients of a portion of that saved recipe, already split out by the app. Copy each into every proposal with the same name, grams and values, and recipe null. Change, add or remove one only when the user asks ("less oil", "without the cheese", "add an egg"). Never add the recipe again as one item.
 - If the message is not about food or drink, reply with kind "question" asking what they consumed.
 
 ## Photos of a meal
